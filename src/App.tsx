@@ -248,7 +248,7 @@ export default function App() {
   const handleLoadUserFile = async (file: File) => {
     if (file.size > 256 * 1024 * 1024) {
       setScanError(
-        'Файл больше 256 МБ. Для дисков и образов на сотни гигабайт скачайте оффлайн-версию ВерниФайл v2 для Windows, macOS или Linux.'
+        'Файл больше 256 МБ. Для дисков, SSD и образов на сотни гигабайт скачайте оффлайн-версию ВерниФайл v3 для Windows, macOS или Linux.'
       );
       setActiveTab('recovery');
       return;
@@ -446,7 +446,7 @@ export default function App() {
         data: f.data,
       }))
     );
-    triggerBlobDownload(zipBlob, 'VerniFile_v2_Recovered.zip');
+    triggerBlobDownload(zipBlob, 'VerniFile_v3_Recovered.zip');
   };
 
   const handleDrop = (e: React.DragEvent) => {
@@ -519,7 +519,7 @@ export default function App() {
                   : 'border-transparent text-slate-600 hover:text-slate-900'
               }`}
             >
-              Оффлайн-версии v2 / v1
+              Оффлайн-версии v3
             </button>
             <button
               type="button"
@@ -563,7 +563,7 @@ export default function App() {
               activeTab === 'desktop' ? 'text-blue-600 font-semibold' : 'text-slate-600'
             }`}
           >
-            Оффлайн-версии v2 / v1
+            Оффлайн-версии v3
           </button>
           <button
             type="button"
@@ -774,17 +774,17 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Desktop v2 Link */}
+              {/* Desktop v3 Link */}
               <div className="pt-5 border-t border-slate-200">
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  Для дисков на 1 ТБ, автопродолжения при обрыве провода и резервных копий iPhone скачайте Версию 2.0 для ПК:
+                  Для дисков, HDD/SSD на 1 ТБ+, длинных 4K-видео до 64 ГБ, NTFS MFT и копий iPhone скачайте Версию 3.0 для ПК:
                 </p>
                 <button
                   type="button"
                   onClick={() => setActiveTab('desktop')}
                   className="mt-2 text-xs font-semibold text-blue-600 hover:text-blue-700 transition-colors"
                 >
-                  Скачать ВерниФайл v2 (Windows / macOS / Linux) →
+                  Скачать ВерниФайл v3 (Windows / macOS / Linux) →
                 </button>
               </div>
             </aside>
@@ -1163,7 +1163,7 @@ export default function App() {
       {/* Quiet Footer */}
       <footer className="border-t border-slate-200 bg-white mt-10">
         <div className="max-w-[1440px] mx-auto px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500">
-          <span>ВерниФайл v2.0 · Полностью оффлайн · Внешние сетевые запросы заблокированы</span>
+          <span>ВерниФайл v3.0 · Полностью оффлайн · Внешние сетевые запросы заблокированы</span>
           <div className="flex items-center gap-4">
             <button
               type="button"

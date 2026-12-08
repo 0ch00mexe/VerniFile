@@ -4,6 +4,7 @@ import {
   PackageVersion,
   TargetOS,
   V2_HIGHLIGHTS,
+  V3_HIGHLIGHTS,
   buildOsPackageZip,
   getMainScriptSource,
   getOsSpec,
@@ -11,12 +12,14 @@ import {
 
 export const DesktopBuildsView: React.FC = () => {
   const [selectedOs, setSelectedOs] = useState<TargetOS>('windows');
-  const [version, setVersion] = useState<PackageVersion>('v2');
+  const [version, setVersion] = useState<PackageVersion>('v3');
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [showSource, setShowSource] = useState(false);
 
   const spec = getOsSpec(selectedOs, version);
   const scriptSource = getMainScriptSource(version);
+  const versionLabel = version === 'v3' ? 'Версия 3.0' : version === 'v2' ? 'Версия 2.0' : 'Версия 1.0';
+  const activeHighlights = version === 'v3' ? V3_HIGHLIGHTS : version === 'v2' ? V2_HIGHLIGHTS : null;
 
   const handleDownloadPackage = (os: TargetOS, ver: PackageVersion = version) => {
     const { blob, filename } = buildOsPackageZip(os, ver);
@@ -47,7 +50,7 @@ export const DesktopBuildsView: React.FC = () => {
           Оффлайн-версии для Windows, macOS и Linux
         </h1>
         <p className="text-sm sm:text-base text-slate-600 mt-2 max-w-2xl leading-relaxed">
-          Полностью автономные программы без доступа в сеть. Версия 2.0 восстанавливает видео, раскладывает файлы по папкам, поддерживает телефоны и сама продолжает работу после отключения кабеля.
+          Полностью автономные программы без доступа в сеть. Версия 3.0 объединяет чтение NTFS MFT и глубокое восстановление видео до 64 ГБ для любых флешек, HDD/SSD и телефонов.
         </p>
       </div>
 
@@ -77,6 +80,17 @@ export const DesktopBuildsView: React.FC = () => {
         <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl">
           <button
             type="button"
+            onClick={() => setVersion('v3')}
+            className={`px-4 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+              version === 'v3'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Версия 3.0 (рекомендуется)
+          </button>
+          <button
+            type="button"
             onClick={() => setVersion('v2')}
             className={`px-4 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
               version === 'v2'
@@ -84,7 +98,7 @@ export const DesktopBuildsView: React.FC = () => {
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Версия 2.0 (новая)
+            Версия 2.0
           </button>
           <button
             type="button"
@@ -95,19 +109,21 @@ export const DesktopBuildsView: React.FC = () => {
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            Версия 1.0 (архив)
+            Версия 1.0
           </button>
         </div>
       </div>
 
-      {/* What's new in v2 summary */}
-      {version === 'v2' && (
+      {/* What's new summary */}
+      {activeHighlights && (
         <div className="bg-white border border-slate-200 rounded-xl p-6 mb-6">
           <h2 className="text-sm font-semibold text-slate-900 mb-3">
-            Что исправлено и добавлено в Версии 2.0
+            {version === 'v3'
+              ? 'Главные возможности Версии 3.0'
+              : 'Что исправлено и добавлено в Версии 2.0'}
           </h2>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-2.5">
-            {V2_HIGHLIGHTS.map((item, idx) => (
+            {activeHighlights.map((item, idx) => (
               <div key={idx} className="flex items-start gap-2.5 text-xs sm:text-sm text-slate-700 leading-relaxed">
                 <CheckCircle2 className="w-4 h-4 text-green-600 shrink-0 mt-0.5" />
                 <span>{item}</span>
@@ -122,7 +138,7 @@ export const DesktopBuildsView: React.FC = () => {
         <div className="p-6 sm:p-8 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-6">
           <div>
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 mb-1.5">
-              <span>{version === 'v2' ? 'Версия 2.0' : 'Версия 1.0'}</span>
+              <span>{versionLabel}</span>
               <span aria-hidden="true">·</span>
               <span>{spec.arch}</span>
               <span aria-hidden="true">·</span>

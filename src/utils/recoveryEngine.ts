@@ -347,6 +347,58 @@ function parseIsoBmff(
   };
 }
 
+function readEbmlVint(buf: Uint8Array, pos: number): { value: number; len: number } | null {
+  if (pos >= buf.length) return null;
+  const first = buf[pos];
+  if (first === 0) return null;
+  let len = 1;
+  let mask = 0x80;
+  while ((first & mask) === 0 && len < 8) {
+    mask >>= 1;
+    len++;
+  }
+  if (pos + len > buf.length) return null;
+  let val = first & (mask - 1);
+  for (let i = 1; i < len; i++) {
+    val = val * 256 + buf[pos + i];
+  }
+  return { value: val, len };
+}
+
+function parseEbmlMkvWebm(
+  buf: Uint8Array,
+  start: number
+): { end: number; ext: string; mime: string } | null {
+  if (start + 32 > buf.length) return null;
+  const ebml = readEbmlVint(buf, start + 4);
+  if (!ebml || ebml.value <= 0 || ebml.value > 128) return null;
+  const ebmlEnd = start + 4 + ebml.len + ebml.value;
+  if (ebmlEnd + 12 > buf.length) return null;
+  const ebmlBody = readAscii(buf, start + 4 + ebml.len, ebml.value).toLowerCase();
+  const ext = ebmlBody.includes('webm') ? 'webm' : ebmlBody.includes('matroska') ? 'mkv' : '';
+  if (!ext) return null;
+  if (!matchBytes(buf, ebmlEnd, [0x18, 0x53, 0x80, 0x67])) return null;
+  const seg = readEbmlVint(buf, ebmlEnd + 4);
+  if (!seg || seg.value < 1024 || seg.value > MAX_CARVE_SIZE) return null;
+  const end = ebmlEnd + 4 + seg.len + seg.value;
+  if (end > buf.length || end - start > MAX_CARVE_SIZE) return null;
+  return {
+    end,
+    ext,
+    mime: ext === 'webm' ? 'video/webm' : 'video/x-matroska',
+  };
+}
+
+function parseStrict7z(buf: Uint8Array, start: number): { end: number } | null {
+  if (start + 32 > buf.length) return null;
+  const view = new DataView(buf.buffer, buf.byteOffset + start, 32);
+  const nextOff = view.getUint32(12, true) + view.getUint32(16, true) * 4294967296;
+  const nextSize = view.getUint32(20, true) + view.getUint32(24, true) * 4294967296;
+  const total = 32 + nextOff + nextSize;
+  if (total < 64 || total > MAX_CARVE_SIZE || start + total > buf.length) return null;
+  return { end: start + total };
+}
+
 function findFatDeletedHints(buf: Uint8Array): Map<number, string> {
   const hints = new Map<number, string>();
   const scanLimit = Math.min(buf.length, 512 * 1024);
@@ -458,6 +510,7 @@ export async function scanBufferForDeletedFiles(
   let pos = 0;
   let fileIndex = 1;
   let skippedBroken = 0;
+  const seenFingerprints = new Set<string>();
 
   const pushFile = (
     ext: string,
@@ -470,6 +523,11 @@ export async function scanBufferForDeletedFiles(
   ) => {
     const data = buffer.slice(offset, endOffset);
     const size = data.length;
+    const headCrc = crc32(data.subarray(0, Math.min(size, 64)));
+    const fp = `${ext}:${size}:${headCrc}`;
+    if (seenFingerprints.has(fp)) return;
+    seenFingerprints.add(fp);
+
     const hintName = fatHints.get(size);
     const prefix = category === 'videos' ? 'video' : category === 'images' ? 'photo' : 'file';
     const name = hintName
@@ -537,19 +595,32 @@ export async function scanBufferForDeletedFiles(
       }
     }
 
-    // 2. RIFF (AVI video / WAV audio)
+    // 1b. MKV / WebM (EBML)
+    if (pos + 32 <= totalBytes && matchBytes(buffer, pos, [0x1a, 0x45, 0xdf, 0xa3])) {
+      const parsed = parseEbmlMkvWebm(buffer, pos);
+      if (parsed) {
+        pushFile(parsed.ext, 'videos', parsed.mime, pos, parsed.end, 'intact');
+        pos = mode === 'quick' ? Math.ceil(parsed.end / SECTOR_SIZE) * SECTOR_SIZE : parsed.end;
+        continue;
+      } else {
+        skippedBroken++;
+      }
+    }
+
+    // 2. RIFF (AVI video / WAV audio / WebP image)
     if (pos + 12 <= totalBytes && matchBytes(buffer, pos, [0x52, 0x49, 0x46, 0x46])) {
       const view = new DataView(buffer.buffer, buffer.byteOffset + pos, 12);
       const chunkSize = view.getUint32(4, true);
       const isWave = matchBytes(buffer, pos + 8, [0x57, 0x41, 0x56, 0x45]);
       const isAvi = matchBytes(buffer, pos + 8, [0x41, 0x56, 0x49, 0x20]);
-      if ((isWave || isAvi) && chunkSize > 32 && chunkSize < MAX_CARVE_SIZE) {
+      const isWebp = matchBytes(buffer, pos + 8, [0x57, 0x45, 0x42, 0x50]);
+      if ((isWave || isAvi || isWebp) && chunkSize > 32 && chunkSize < MAX_CARVE_SIZE) {
         const end = Math.min(totalBytes, pos + 8 + chunkSize);
         if (pos + 8 + chunkSize <= totalBytes) {
           pushFile(
-            isWave ? 'wav' : 'avi',
-            isWave ? 'audio' : 'videos',
-            isWave ? 'audio/wav' : 'video/x-msvideo',
+            isWave ? 'wav' : isWebp ? 'webp' : 'avi',
+            isWave ? 'audio' : isWebp ? 'images' : 'videos',
+            isWave ? 'audio/wav' : isWebp ? 'image/webp' : 'video/x-msvideo',
             pos,
             end,
             'intact'
@@ -642,6 +713,18 @@ export async function scanBufferForDeletedFiles(
         const info = classifyZipExtension(buffer.subarray(pos, end));
         pushFile(info.ext, info.category, info.mime, pos, end, 'intact');
         pos = mode === 'quick' ? Math.ceil(end / SECTOR_SIZE) * SECTOR_SIZE : end;
+        continue;
+      } else {
+        skippedBroken++;
+      }
+    }
+
+    // 7b. Strict 7-Zip archive
+    if (pos + 32 <= totalBytes && matchBytes(buffer, pos, [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c])) {
+      const parsed = parseStrict7z(buffer, pos);
+      if (parsed) {
+        pushFile('7z', 'archives', 'application/x-7z-compressed', pos, parsed.end, 'intact');
+        pos = mode === 'quick' ? Math.ceil(parsed.end / SECTOR_SIZE) * SECTOR_SIZE : parsed.end;
         continue;
       } else {
         skippedBroken++;

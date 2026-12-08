@@ -1,9 +1,10 @@
 import { buildZipBlob } from './zipBuilder';
+import vernifileV3Source from '../../desktop/vernifile_v3.py?raw';
 import vernifileV2Source from '../../desktop/vernifile_v2.py?raw';
 import vernifileV1Source from '../../desktop/vernifile_desktop.py?raw';
 
 export type TargetOS = 'windows' | 'macos' | 'linux';
-export type PackageVersion = 'v2' | 'v1';
+export type PackageVersion = 'v3' | 'v2' | 'v1';
 
 export interface OsPackageSpec {
   id: TargetOS;
@@ -20,6 +21,16 @@ export interface OsPackageSpec {
   safetyNote: string;
 }
 
+export const V3_HIGHLIGHTS: string[] = [
+  'Гибридный движок: чтение таблицы NTFS ($MFT) возвращает реальные имена, даты и фрагментированные 4K-видео',
+  'Потоковое восстановление длинных видео до 64 ГБ (MP4, MOV, M4V, 3GP, AVI, MKV, WebM) без нарезки на кадры',
+  'Подключи что угодно: флешки, SD-карты, внешние и внутренние HDD/SSD, Android и локальные копии iPhone',
+  'Тихое автоопределение USB без единого мигания чёрного окна терминала на Windows (Win32 API)',
+  'Пауза и продолжение, реальная скорость (МБ/с), прогноз времени и защита от переполнения диска сохранения',
+  'Отсев битых файлов, защита от дубликатов, сортировка по папкам и понятный Отчёт_восстановления.txt',
+  'Автопродолжение при обрыве провода на любом гигабайте и явная зелёная галочка завершения ✓',
+];
+
 export const V2_HIGHLIGHTS: string[] = [
   'Настоящее восстановление видео (MP4, MOV, AVI) без нарезки на отдельные кадры',
   'Проверка целостности фото и документов — битые файлы автоматически отсеиваются',
@@ -31,18 +42,20 @@ export const V2_HIGHLIGHTS: string[] = [
 ];
 
 export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec {
-  const isV2 = version === 'v2';
-  const suffix = isV2 ? '_v2' : '';
+  const suffix = version === 'v3' ? '_v3' : version === 'v2' ? '_v2' : '';
 
   if (os === 'windows') {
     return {
       id: 'windows',
       name: 'Windows',
-      subtitle: isV2
-        ? 'Версия 2.0 · Без мигания терминала, видео, папки, автопродолжение'
-        : 'Версия 1.0 (архив) · Базовая автономная сборка для Windows 10/11',
+      subtitle:
+        version === 'v3'
+          ? 'Версия 3.0 · NTFS MFT, видео до 64 ГБ, SSD/HDD, флешки, телефоны, пауза и ETA'
+          : version === 'v2'
+          ? 'Версия 2.0 · Без мигания терминала, видео, папки, автопродолжение'
+          : 'Версия 1.0 (архив) · Базовая автономная сборка для Windows 10/11',
       arch: 'x86_64 · ARM64',
-      deviceFormat: '[USB Флешка] \\\\.\\PhysicalDriveN и диски D:, E:, F:',
+      deviceFormat: '[USB / SSD / HDD / Телефон] \\\\.\\D:, \\\\.\\PhysicalDriveN и папки',
       quickCommand: `python vernifile${suffix}_windows.py`,
       launcherFile: `Запуск_Windows${suffix}.bat`,
       mainScriptFile: `vernifile${suffix}_windows.py`,
@@ -50,15 +63,15 @@ export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec 
       requirements: [
         'Windows 10 или Windows 11 (интернет не нужен)',
         'Python 3.10+ (или готовый .exe из GitHub Releases / Собрать_EXE.bat)',
-        'Запуск от имени администратора для доступа к флешкам и дискам',
+        'Запуск от имени администратора для прямого доступа к флешкам и дискам',
       ],
       steps: [
-        'Распакуйте архив на рабочий стол или другой диск (не на ту флешку, которую восстанавливаете).',
-        `Подключите флешку, диск или телефон и нажмите правой кнопкой по Запуск_Windows${suffix}.bat → «Запуск от имени администратора».`,
-        'Выберите носитель в меню, укажите папку на другом диске и нажмите «Начать восстановление».',
+        'Распакуйте архив на рабочий стол или другой диск (не на тот носитель, который восстанавливаете).',
+        `Подключите флешку, HDD/SSD или телефон и нажмите правой кнопкой по Запуск_Windows${suffix}.bat → «Запуск от имени администратора».`,
+        'Выберите носитель в одном меню, укажите папку на другом диске и нажмите «Начать восстановление».',
       ],
       safetyNote:
-        'Работает строго оффлайн без сетевых библиотек. Если кабель случайно отойдёт, v2 сохранит точку остановки и продолжит с того же гигабайта.',
+        'Работает строго оффлайн без сетевых модулей. Если кабель случайно отойдёт, программа сохранит точку остановки и сама продолжит с того же места.',
     };
   }
 
@@ -66,11 +79,14 @@ export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec 
     return {
       id: 'macos',
       name: 'macOS',
-      subtitle: isV2
-        ? 'Версия 2.0 · Видео, папки по дате, iPhone-копии, автопродолжение'
-        : 'Версия 1.0 (архив) · Базовая автономная сборка для macOS 12+',
+      subtitle:
+        version === 'v3'
+          ? 'Версия 3.0 · Видео до 64 ГБ, NTFS MFT, флешки/SSD/HDD, копии iPhone и Android'
+          : version === 'v2'
+          ? 'Версия 2.0 · Видео, папки по дате, iPhone-копии, автопродолжение'
+          : 'Версия 1.0 (архив) · Базовая автономная сборка для macOS 12+',
       arch: 'ARM64 (M1–M4) · Intel x64',
-      deviceFormat: '[USB Флешка] /dev/rdiskN и тома /Volumes/*',
+      deviceFormat: '[USB / SSD / Телефон] /dev/rdiskN, /Volumes/* и копии iPhone',
       quickCommand: `sudo python3 vernifile${suffix}_macos.py`,
       launcherFile: `Запуск_macOS${suffix}.command`,
       mainScriptFile: `vernifile${suffix}_macos.py`,
@@ -81,23 +97,26 @@ export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec 
         'Права администратора (sudo) для чтения /dev/rdiskN',
       ],
       steps: [
-        'Распакуйте архив и подключите флешку, карту памяти или внешний диск к Mac.',
+        'Распакуйте архив и подключите флешку, карту памяти, внешний диск или телефон к Mac.',
         `Откройте Запуск_macOS${suffix}.command (при первом запуске: Ctrl + клик → Открыть).`,
-        'Выберите нужный диск или локальную копию iPhone и папку сохранения на Mac.',
+        'Выберите нужный диск или резервную копию iPhone и папку сохранения на Mac.',
       ],
       safetyNote:
-        'Полностью оффлайн, открывает диски строго только для чтения и защищает от сохранения на тот же том.',
+        'Полностью оффлайн, открывает диски строго только для чтения и контролирует свободное место в папке сохранения.',
     };
   }
 
   return {
     id: 'linux',
     name: 'Linux',
-    subtitle: isV2
-      ? 'Версия 2.0 · Видео, сортировка по папкам, автопродолжение при обрыве'
-      : 'Версия 1.0 (архив) · Базовая автономная сборка для Linux',
+    subtitle:
+      version === 'v3'
+        ? 'Версия 3.0 · NTFS MFT, видео до 64 ГБ, все диски/SSD/флешки, пауза и автопродолжение'
+        : version === 'v2'
+        ? 'Версия 2.0 · Видео, сортировка по папкам, автопродолжение при обрыве'
+        : 'Версия 1.0 (архив) · Базовая автономная сборка для Linux',
     arch: 'x86_64 · ARM64',
-    deviceFormat: '[USB Флешка] /dev/sdX, /dev/nvmeXnY и /dev/mmcblkX',
+    deviceFormat: '[USB / SSD / HDD] /dev/sdX, /dev/nvmeXnY и /dev/mmcblkX',
     quickCommand: `sudo python3 vernifile${suffix}_linux.py`,
     launcherFile: `start_linux${suffix}.sh`,
     mainScriptFile: `vernifile${suffix}_linux.py`,
@@ -108,27 +127,29 @@ export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec 
       'Права root (sudo или pkexec) для чтения блочных устройств',
     ],
     steps: [
-      'Распакуйте архив и подключите флешку или карту памяти.',
+      'Распакуйте архив и подключите флешку, HDD/SSD или карту памяти.',
       `Запустите ./start_linux${suffix}.sh (или откройте ярлык VerniFile${suffix}.desktop).`,
-      'Выберите USB-накопитель в выпадающем меню и укажите папку на другом разделе.',
+      'Выберите накопитель в списке и укажите папку на другом разделе.',
     ],
     safetyNote:
-      'Сетевые модули отсутствуют. Рекомендуется отмонтировать флешку (umount) перед глубоким сканированием.',
+      'Сетевые модули отсутствуют. Рекомендуется отмонтировать носитель (umount) перед глубоким сканированием.',
   };
 }
 
 export function getMainScriptSource(version: PackageVersion): string {
-  return version === 'v2' ? vernifileV2Source : vernifileV1Source;
+  if (version === 'v3') return vernifileV3Source;
+  if (version === 'v2') return vernifileV2Source;
+  return vernifileV1Source;
 }
 
 export function buildOsPackageZip(
   os: TargetOS,
-  version: PackageVersion = 'v2'
+  version: PackageVersion = 'v3'
 ): { blob: Blob; filename: string } {
   const encoder = new TextEncoder();
   const spec = getOsSpec(os, version);
   const pythonCode = getMainScriptSource(version);
-  const vTag = version === 'v2' ? 'v2' : 'v1';
+  const vTag = version;
 
   if (os === 'windows') {
     const bat = `@echo off
@@ -160,7 +181,7 @@ python -m PyInstaller --noconfirm --onefile --windowed --name "VerniFile_${vTag}
 echo Готово! Файл находится в папке dist\\VerniFile_${vTag}_Windows.exe
 pause
 `;
-    const readme = `ВерниФайл ${vTag} для Windows — Оффлайн-восстановление файлов\r\n========================================================\r\n\r\n1. Работает полностью без интернета.\r\n2. Нажмите правой кнопкой по ${spec.launcherFile} -> Запуск от имени администратора.\r\n3. Выберите флешку, диск или телефон и папку для сохранения на другом диске.\r\n4. Найденные файлы автоматически раскладываются по папкам Фото, Видео, Документы и Архивы.\r\n`;
+    const readme = `ВерниФайл ${vTag} для Windows — Оффлайн-восстановление файлов\r\n========================================================\r\n\r\n1. Работает полностью без интернета.\r\n2. Нажмите правой кнопкой по ${spec.launcherFile} -> Запуск от имени администратора.\r\n3. Выберите флешку, HDD/SSD или телефон и папку для сохранения на другом диске.\r\n4. Найденные файлы автоматически раскладываются по папкам Фото, Видео, Документы, Архивы и Аудио.\r\n`;
 
     const blob = buildZipBlob([
       { name: spec.mainScriptFile, data: encoder.encode(pythonCode) },
@@ -187,7 +208,7 @@ cd "$(dirname "$0")"
 python3 -m PyInstaller --noconfirm --onefile --windowed --name "VerniFile_${vTag}_macOS" "./${spec.mainScriptFile}"
 echo "Готово: dist/VerniFile_${vTag}_macOS.app"
 `;
-    const readme = `ВерниФайл ${vTag} для macOS — Оффлайн-восстановление файлов\n======================================================\n\n1. Сеть полностью отключена.\n2. Подключите флешку или диск и откройте ${spec.launcherFile}.\n3. Выберите носитель и папку сохранения на Mac.\n`;
+    const readme = `ВерниФайл ${vTag} для macOS — Оффлайн-восстановление файлов\n======================================================\n\n1. Сеть полностью отключена.\n2. Подключите флешку, SSD/HDD или телефон и откройте ${spec.launcherFile}.\n3. Выберите носитель и папку сохранения на Mac.\n`;
 
     const blob = buildZipBlob([
       { name: spec.mainScriptFile, data: encoder.encode(pythonCode), executable: true },
@@ -229,7 +250,7 @@ Icon=drive-harddisk
 Terminal=false
 Categories=System;Utility;
 `;
-  const readme = `ВерниФайл ${vTag} для Linux — Оффлайн-восстановление файлов\n======================================================\n\n1. Сеть полностью отключена.\n2. Подключите флешку и запустите ./${spec.launcherFile} (требуется python3-tk).\n3. Файлы автоматически сортируются по папкам Фото, Видео, Документы и Архивы.\n`;
+  const readme = `ВерниФайл ${vTag} для Linux — Оффлайн-восстановление файлов\n======================================================\n\n1. Сеть полностью отключена.\n2. Подключите флешку или диск и запустите ./${spec.launcherFile} (требуется python3-tk).\n3. Файлы автоматически сортируются по папкам Фото, Видео, Документы, Архивы и Аудио.\n`;
 
   const blob = buildZipBlob([
     { name: spec.mainScriptFile, data: encoder.encode(pythonCode), executable: true },
