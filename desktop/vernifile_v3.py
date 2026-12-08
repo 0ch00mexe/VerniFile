@@ -489,6 +489,8 @@ def scan_ntfs_deleted_mft(
     on_found,
     on_status,
     check_free_space,
+    on_broken=None,
+    save_partials: bool = True,
 ):
     """
     Stage 1: If the selected volume is NTFS, scan $MFT records to recover deleted files
@@ -637,7 +639,7 @@ def scan_ntfs_deleted_mft(
 
                 if not best_name or real_size < 4096 or real_size > MAX_VIDEO_SIZE:
                     continue
-                if best_name.startswith("$"):
+                if best_name.startswith("$") or best_name.startswith("._"):
                     continue
 
                 ext = os.path.splitext(best_name)[1].lower()
@@ -663,6 +665,8 @@ def scan_ntfs_deleted_mft(
                     continue
 
                 if not verify_header_matches_ext(head_sample, ext):
+                    if on_broken:
+                        on_broken()
                     continue
 
                 # Compute deduplication fingerprint (head + size)
@@ -701,7 +705,58 @@ def scan_ntfs_deleted_mft(
                                         remaining -= len(buf)
                     if os.path.getsize(dest_path) < min(real_size, 4096):
                         os.remove(dest_path)
+                        if on_broken:
+                            on_broken()
                         continue
+
+                    is_raw_photo = ext in (".nef", ".cr2", ".dng", ".arw")
+                    is_intact = verify_full_mft_file_integrity(dest_path, ext)
+
+                    if is_intact:
+                        # For intact RAW photos (.nef/.cr2/.dng/.arw), also extract an instantly-openable JPG preview!
+                        if is_raw_photo:
+                            prev_jpg = extract_embedded_jpeg_preview(dest_path, is_jpeg_source=False)
+                            if prev_jpg and check_free_space(len(prev_jpg)):
+                                base_no_ext = os.path.splitext(best_name)[0]
+                                prev_path = out_path_fn("Фото", "Превью_RAW", "jpg", f"{base_no_ext}_preview.jpg")
+                                try:
+                                    with open(prev_path, "wb") as pf:
+                                        pf.write(prev_jpg)
+                                    on_found(prev_path, "JPG (RAW)", len(prev_jpg), "Фото")
+                                except OSError:
+                                    pass
+                    else:
+                        if save_partials:
+                            # 1. Extract standalone zoomable EXIF/RAW JPEG preview so it NEVER turns gray on zoom!
+                            if ext in (".jpg", ".jpeg") or is_raw_photo:
+                                prev_jpg = extract_embedded_jpeg_preview(
+                                    dest_path, is_jpeg_source=(ext in (".jpg", ".jpeg"))
+                                )
+                                if prev_jpg and check_free_space(len(prev_jpg)):
+                                    base_no_ext = os.path.splitext(best_name)[0]
+                                    prev_path = out_path_fn("Фото", "Превью_из_битых", "jpg", f"{base_no_ext}_preview.jpg")
+                                    try:
+                                        with open(prev_path, "wb") as pf:
+                                            pf.write(prev_jpg)
+                                        on_found(prev_path, "JPG (Превью)", len(prev_jpg), "Фото")
+                                    except OSError:
+                                        pass
+                            # 2. Keep the original partial file separately so no partial pixels are ever lost!
+                            partial_dest = out_path_fn("Частично_восстановленные", cat, ext.lstrip("."), best_name)
+                            try:
+                                os.replace(dest_path, partial_dest)
+                                dest_path = partial_dest
+                            except OSError:
+                                pass
+                            seen_fingerprints.add(fp)
+                            recovered_from_mft += 1
+                            on_found(dest_path, f"{ext.lstrip('.').upper()} (Част.)", real_size, cat)
+                            continue
+                        else:
+                            os.remove(dest_path)
+                            if on_broken:
+                                on_broken()
+                            continue
                 except OSError:
                     if os.path.exists(dest_path):
                         try:
@@ -729,6 +784,10 @@ def verify_header_matches_ext(head: bytes, ext: str) -> bool:
         return head.startswith(b"\x89PNG\r\n\x1a\n")
     if ext == ".gif":
         return head.startswith(b"GIF87a") or head.startswith(b"GIF89a")
+    if ext == ".bmp":
+        return head.startswith(b"BM")
+    if ext in (".nef", ".cr2", ".dng", ".arw", ".tif", ".tiff"):
+        return head.startswith(b"II\x2a\x00") or head.startswith(b"MM\x00\x2a")
     if ext == ".webp":
         return head[0:4] == b"RIFF" and head[8:12] == b"WEBP"
     if ext in (".mp4", ".mov", ".m4v", ".3gp", ".heic", ".heif", ".m4a"):
@@ -737,20 +796,122 @@ def verify_header_matches_ext(head: bytes, ext: str) -> bool:
         return head[0:4] == b"RIFF" and head[8:12] == b"AVI "
     if ext in (".mkv", ".webm"):
         return head.startswith(b"\x1a\x45\xdf\xa3")
+    if ext in (".mts", ".m2ts"):
+        return head[0] == 0x47 or (len(head) >= 5 and head[4] == 0x47)
     if ext == ".pdf":
         return head.startswith(b"%PDF-")
     if ext in (".zip", ".docx", ".xlsx", ".pptx", ".odt"):
         return head.startswith(b"PK\x03\x04")
+    if ext in (".doc", ".xls", ".ppt"):
+        return head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+    if ext == ".rtf":
+        return head.startswith(b"{\\rtf")
     if ext == ".7z":
         return head.startswith(b"7z\xbc\xaf\x27\x1c")
     if ext == ".rar":
         return head.startswith(b"Rar!\x1a\x07")
+    if ext == ".gz":
+        return head.startswith(b"\x1f\x8b")
     if ext == ".wav":
         return head[0:4] == b"RIFF" and head[8:12] == b"WAVE"
     if ext == ".flac":
         return head.startswith(b"fLaC")
+    if ext == ".ogg":
+        return head.startswith(b"OggS")
     if ext == ".mp3":
         return head.startswith(b"ID3") or (head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)
+    return True
+
+
+def verify_full_mft_file_integrity(path: str, ext: str) -> bool:
+    """
+    Deep structural validation after NTFS MFT extraction.
+    Catches half-overwritten JPEGs (where only the tiny EXIF preview survived and the body is gray!),
+    overwritten NEF/RAW shells, broken PNGs, truncated PDFs/ZIPs, and unreadable videos.
+    """
+    try:
+        fsize = os.path.getsize(path)
+        if fsize < 512:
+            return False
+
+        if ext in (".jpg", ".jpeg"):
+            if fsize > MAX_PHOTO_SIZE:
+                return True
+            with open(path, "rb") as jf:
+                res = carve_strict_jpeg(jf, 0, min_bytes=512)
+            if not res:
+                return False
+            end_off = res[0]
+            # Real intact JPEG must reach near the actual end of the file (not stop at tiny EXIF thumb)
+            return end_off >= int(fsize * 0.85)
+
+        if ext == ".png":
+            with open(path, "rb") as pf:
+                res = carve_strict_png(pf, 0)
+            return res is not None
+
+        if ext in (".nef", ".cr2", ".dng", ".arw"):
+            with open(path, "rb") as rf:
+                hdr = rf.read(16)
+                if len(hdr) < 8:
+                    return False
+                if hdr[:4] == b"II\x2a\x00":
+                    endian = "<"
+                elif hdr[:4] == b"MM\x00\x2a":
+                    endian = ">"
+                else:
+                    return False
+                ifd_off = struct.unpack(endian + "I", hdr[4:8])[0]
+                if ifd_off < 8 or ifd_off + 2 > fsize:
+                    return False
+                rf.seek(ifd_off)
+                ec_raw = rf.read(2)
+                if len(ec_raw) < 2:
+                    return False
+                entry_count = struct.unpack(endian + "H", ec_raw)[0]
+                if entry_count < 3 or entry_count > 256:
+                    return False
+                # Reject zero-wiped or overwritten tails
+                rf.seek(max(0, fsize - 4096))
+                tail = rf.read(4096)
+                if len(set(tail)) <= 2:
+                    return False
+            return True
+
+        if ext == ".pdf":
+            with open(path, "rb") as pf:
+                pf.seek(max(0, fsize - 4096))
+                tail = pf.read(4096)
+            return b"%%EOF" in tail
+
+        if ext in (".zip", ".docx", ".xlsx", ".pptx", ".odt"):
+            if fsize <= MAX_DOC_SIZE:
+                with zipfile.ZipFile(path, "r") as zf:
+                    return len(zf.namelist()) > 0
+            return True
+
+        if ext in (".mp4", ".mov", ".m4v", ".3gp"):
+            with open(path, "rb") as vf:
+                cur = 0
+                seen = set()
+                boxes = 0
+                while cur + 8 <= fsize and boxes < 256:
+                    vf.seek(cur)
+                    hdr = vf.read(16)
+                    if len(hdr) < 8:
+                        break
+                    s32, bt = struct.unpack(">I4s", hdr[:8])
+                    if bt not in VALID_ISOBMFF_BOXES:
+                        break
+                    bs = struct.unpack(">Q", hdr[8:16])[0] if (s32 == 1 and len(hdr) >= 16) else s32
+                    if bs < 8 or cur + bs > fsize + 65536:
+                        break
+                    seen.add(bt)
+                    cur += bs
+                    boxes += 1
+                return (b"mdat" in seen) and (b"moov" in seen or b"moof" in seen)
+    except Exception:
+        return False
     return True
 
 
@@ -786,7 +947,48 @@ def extract_mp4_year_month(header_bytes: bytes) -> str:
     return "Без_даты"
 
 
-def carve_strict_jpeg(f, abs_offset: int, min_bytes: int = 8192):
+def extract_embedded_jpeg_preview(source, is_jpeg_source: bool = True):
+    """
+    Extracts the largest intact, standalone JPEG preview embedded inside:
+    - a half-overwritten JPEG's EXIF APP1 block (so the user can open & zoom it without turning gray!), or
+    - a Nikon/Canon/Sony RAW file (.nef/.cr2/.dng/.arw) which embeds a crisp high-res JPEG preview.
+    """
+    try:
+        if isinstance(source, (bytes, bytearray)):
+            buf = bytes(source[: 2 * 1024 * 1024])
+        else:
+            with open(source, "rb") as sf:
+                buf = sf.read(2 * 1024 * 1024)
+    except OSError:
+        return None
+
+    if len(buf) < 1024:
+        return None
+
+    best_jpg = None
+    search_pos = 2 if is_jpeg_source else 0
+    attempts = 0
+    n = len(buf)
+
+    while search_pos < n - 512 and attempts < 24:
+        idx = buf.find(b"\xff\xd8\xff", search_pos)
+        if idx == -1:
+            break
+        attempts += 1
+        # Validate candidate embedded JPEG cleanly
+        res = carve_strict_jpeg(io.BytesIO(buf[idx:]), 0, min_bytes=1024, min_dim=32)
+        if res:
+            end_len, payload, _ = res
+            if best_jpg is None or len(payload) > len(best_jpg):
+                best_jpg = payload
+            search_pos = idx + max(4, end_len)
+        else:
+            search_pos = idx + 3
+
+    return best_jpg
+
+
+def carve_strict_jpeg(f, abs_offset: int, min_bytes: int = 8192, min_dim: int = 64):
     """Walk real JPEG markers (SOI -> SOF -> SOS -> entropy scan -> EOI)."""
     f.seek(abs_offset)
     buf = f.read(min(MAX_PHOTO_SIZE, 20 * 1024 * 1024))
@@ -821,7 +1023,7 @@ def carve_strict_jpeg(f, abs_offset: int, min_bytes: int = 8192):
         if marker in (0xc0, 0xc1, 0xc2) and seg_len >= 7:
             h = struct.unpack(">H", buf[pos + 3 : pos + 5])[0]
             w = struct.unpack(">H", buf[pos + 5 : pos + 7])[0]
-            if w < 64 or h < 64 or w > 30000 or h > 30000:
+            if w < min_dim or h < min_dim or w > 30000 or h > 30000:
                 return None
             has_sof = True
         if marker == 0xda:
@@ -1220,10 +1422,140 @@ def get_file_date_folder(filepath: str) -> str:
 
 
 # ==============================================================================
-# Modern Polished Offline UI (VerniFile v3.0)
+# Sector-Aligned Raw Device Reader (Prevents Windows Errno 22 on Unaligned Seeks)
+# ==============================================================================
+
+class SectorAlignedReader:
+    """
+    Wraps raw Windows volumes (\\\\.\\E:, \\\\.\\PhysicalDriveN) and disk images so ANY
+    arbitrary seek() or read() size automatically aligns to 4096-byte sector boundaries.
+    """
+
+    def __init__(self, path: str, align: int = 4096, total_size: int = 0):
+        self.path = path
+        self.align = align
+        self.total_size = int(total_size or 0)
+        self.is_raw_win = sys.platform.startswith("win") and path.startswith("\\\\.\\")
+        self._raw = open(path, "rb", buffering=0 if self.is_raw_win else -1)
+        self._pos = 0
+        self._cache_start = -1
+        self._cache_data = b""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    def close(self):
+        try:
+            self._raw.close()
+        except OSError:
+            pass
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence == os.SEEK_SET:
+            self._pos = max(0, int(offset))
+        elif whence == os.SEEK_CUR:
+            self._pos = max(0, self._pos + int(offset))
+        elif whence == os.SEEK_END:
+            if not self.is_raw_win:
+                self._raw.seek(offset, os.SEEK_END)
+                self._pos = self._raw.tell()
+            else:
+                sz = self.total_size or get_source_total_size(self.path)
+                self._pos = max(0, sz + int(offset))
+        return self._pos
+
+    def read(self, n: int = -1) -> bytes:
+        if self.total_size > 0 and self._pos >= self.total_size:
+            return b""
+        if not self.is_raw_win:
+            self._raw.seek(self._pos)
+            data = self._raw.read(n) if n >= 0 else self._raw.read()
+            self._pos += len(data)
+            return data
+
+        if n <= 0:
+            return b""
+
+        # Fast path: serve small reads (e.g. MP4 box headers, PNG chunks) from 64 KB sector cache
+        if (
+            self._cache_start >= 0
+            and self._pos >= self._cache_start
+            and self._pos + n <= self._cache_start + len(self._cache_data)
+        ):
+            rel = self._pos - self._cache_start
+            out = self._cache_data[rel : rel + n]
+            self._pos += len(out)
+            return out
+
+        a = self.align
+        aligned_start = (self._pos // a) * a
+        lead = self._pos - aligned_start
+        # For small reads (< 64 KB), prefetch a 64 KB aligned window to cache sequential headers
+        fetch_len = max(65536, ((lead + n + a - 1) // a) * a) if n < 65536 else ((lead + n + a - 1) // a) * a
+        if self.total_size > 0 and aligned_start + fetch_len > self.total_size:
+            avail = ((self.total_size - aligned_start) // a) * a
+            if avail <= 0:
+                return b""
+            fetch_len = avail
+
+        self._raw.seek(aligned_start)
+        raw_buf = self._raw.read(fetch_len)
+        if not raw_buf:
+            return b""
+
+        if len(raw_buf) <= 262144:
+            self._cache_start = aligned_start
+            self._cache_data = raw_buf
+
+        out = raw_buf[lead : lead + n]
+        self._pos += len(out)
+        return out
+
+
+def enable_hidpi():
+    """Enable crisp HiDPI rendering on Windows 10/11 displays."""
+    if sys.platform.startswith("win"):
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+
+
+# ==============================================================================
+# Modern Polished Offline UI (VerniFile v3.0 — Crisp Flat Design, Zero Dependencies)
 # ==============================================================================
 
 class VerniFileV3App:
+    # Clean modern palette matching VerniFile web design
+    BG_CANVAS = "#F1F5F9"
+    BG_CARD = "#FFFFFF"
+    BG_SUBTLE = "#F8FAFC"
+    BORDER = "#E2E8F0"
+    BORDER_STRONG = "#CBD5E1"
+    TEXT_PRIMARY = "#0F172A"
+    TEXT_SECONDARY = "#475569"
+    TEXT_MUTED = "#64748B"
+    ACCENT = "#2563EB"
+    ACCENT_HOVER = "#1D4ED8"
+    ACCENT_SOFT = "#EFF6FF"
+    ACCENT_BORDER = "#93C5FD"
+    GREEN = "#16A34A"
+    GREEN_BG = "#DCFCE7"
+    GREEN_TEXT = "#14532D"
+    RED_BG = "#FEF2F2"
+    RED_HOVER = "#FEE2E2"
+    RED_BORDER = "#FECACA"
+    RED_TEXT = "#B91C1C"
+
     def __init__(self, root: tk.Tk):
         self.root = root
         self.os_name = (
@@ -1231,10 +1563,17 @@ class VerniFileV3App:
             else "macOS" if sys.platform == "darwin"
             else "Linux"
         )
-        self.root.title(f"ВерниФайл v{VERSION} ({self.os_name}) — Автономное восстановление")
-        self.root.geometry("980x720")
-        self.root.minsize(820, 600)
-        self.root.configure(bg="#F8FAFC")
+        self.ui_font = (
+            "Segoe UI" if sys.platform.startswith("win")
+            else "SF Pro Text" if sys.platform == "darwin"
+            else "Ubuntu"
+        )
+        self.root.title(f"ВерниФайл v{VERSION} — Автономное восстановление")
+        self.root.geometry("1040x760")
+        self.root.minsize(880, 640)
+        self.root.configure(bg=self.BG_CANVAS)
+
+        self._set_custom_icon()
 
         self.stop_flag = threading.Event()
         self.pause_event = threading.Event()
@@ -1248,175 +1587,490 @@ class VerniFileV3App:
         self.recovered_bytes = 0
         self.file_seq = 0
         self.last_out_dir = ""
+        self._progress_pct = 0.0
+        self._progress_done = False
+        self._row_index = 0
 
         self._build_ui()
         self.refresh_sources_async(initial=True)
         self._schedule_silent_hotplug_watch()
 
+    def _set_custom_icon(self):
+        """Draw a crisp 32x32 blue icon in pure Tkinter to replace the default Tk feather."""
+        try:
+            img = tk.PhotoImage(width=32, height=32)
+            # Rounded blue tile background
+            for y in range(32):
+                for x in range(32):
+                    in_corner = (
+                        (x < 4 and y < 4 and (3 - x) ** 2 + (3 - y) ** 2 > 14)
+                        or (x > 27 and y < 4 and (x - 28) ** 2 + (3 - y) ** 2 > 14)
+                        or (x < 4 and y > 27 and (3 - x) ** 2 + (y - 28) ** 2 > 14)
+                        or (x > 27 and y > 27 and (x - 28) ** 2 + (y - 28) ** 2 > 14)
+                    )
+                    if not in_corner:
+                        img.put("#2563EB" if y < 16 else "#1D4ED8", (x, y))
+            # Crisp white checkmark / recovery arrow emblem
+            pts = [
+                (8, 17), (9, 17), (9, 18), (10, 18), (10, 19), (11, 19),
+                (11, 20), (12, 20), (12, 21), (13, 21), (13, 22), (14, 21),
+                (15, 20), (16, 19), (17, 18), (18, 17), (19, 16), (20, 15),
+                (21, 14), (22, 13), (23, 12), (24, 11),
+            ]
+            for px, py in pts:
+                for dx in (0, 1):
+                    for dy in (0, 1, -1):
+                        if 0 <= px + dx < 32 and 0 <= py + dy < 32:
+                            img.put("#FFFFFF", (px + dx, py + dy))
+            self._app_icon = img
+            self.root.iconphoto(True, self._app_icon)
+        except Exception:
+            pass
+
+    def _make_flat_button(self, parent, text, command, variant="secondary", padx=14, pady=7):
+        if variant == "primary":
+            bg, hover, fg, border = self.ACCENT, self.ACCENT_HOVER, "#FFFFFF", self.ACCENT
+            font_spec = (self.ui_font, 10, "bold")
+        elif variant == "danger":
+            bg, hover, fg, border = self.RED_BG, self.RED_HOVER, self.RED_TEXT, self.RED_BORDER
+            font_spec = (self.ui_font, 9, "bold")
+        elif variant == "success":
+            bg, hover, fg, border = self.GREEN_BG, "#BBF7D0", self.GREEN_TEXT, "#86EFAC"
+            font_spec = (self.ui_font, 9, "bold")
+        else:
+            bg, hover, fg, border = self.BG_CARD, self.BG_CANVAS, self.TEXT_PRIMARY, self.BORDER_STRONG
+            font_spec = (self.ui_font, 9)
+
+        wrap = tk.Frame(parent, bg=border, padx=1, pady=1)
+        btn = tk.Button(
+            wrap,
+            text=text,
+            command=command,
+            bg=bg,
+            fg=fg,
+            activebackground=hover,
+            activeforeground=fg,
+            disabledforeground="#94A3B8",
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            font=font_spec,
+            padx=padx,
+            pady=pady,
+            cursor="hand2",
+        )
+        btn.pack(fill=tk.BOTH, expand=True)
+        btn._normal_bg = bg
+        btn._hover_bg = hover
+        btn._variant = variant
+        btn._wrap = wrap
+
+        def on_enter(_e):
+            if str(btn["state"]) != "disabled":
+                btn.config(bg=hover)
+
+        def on_leave(_e):
+            if str(btn["state"]) != "disabled":
+                btn.config(bg=bg)
+
+        btn.bind("<Enter>", on_enter)
+        btn.bind("<Leave>", on_leave)
+        return wrap, btn
+
+    def _set_btn_enabled(self, btn, enabled: bool):
+        if enabled:
+            btn.config(state=tk.NORMAL, bg=btn._normal_bg, cursor="hand2")
+            if btn._variant == "primary":
+                btn._wrap.config(bg=self.ACCENT)
+        else:
+            disabled_bg = "#93C5FD" if btn._variant == "primary" else "#F1F5F9"
+            disabled_border = "#93C5FD" if btn._variant == "primary" else self.BORDER
+            btn.config(state=tk.DISABLED, bg=disabled_bg, cursor="arrow")
+            btn._wrap.config(bg=disabled_border)
+
+    def _make_toggle_chip(self, parent, label: str, var: tk.BooleanVar):
+        wrap = tk.Frame(parent, padx=1, pady=1)
+        btn = tk.Button(
+            wrap,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            font=(self.ui_font, 9, "bold"),
+            padx=11,
+            pady=5,
+            cursor="hand2",
+        )
+        btn.pack()
+
+        def sync():
+            if var.get():
+                wrap.config(bg=self.ACCENT_BORDER)
+                btn.config(
+                    text=f"✓  {label}",
+                    bg=self.ACCENT_SOFT,
+                    fg=self.ACCENT_HOVER,
+                    activebackground="#DBEAFE",
+                    activeforeground=self.ACCENT_HOVER,
+                )
+            else:
+                wrap.config(bg=self.BORDER)
+                btn.config(
+                    text=f"○  {label}",
+                    bg=self.BG_SUBTLE,
+                    fg=self.TEXT_MUTED,
+                    activebackground=self.BG_CANVAS,
+                    activeforeground=self.TEXT_PRIMARY,
+                )
+
+        def toggle():
+            var.set(not var.get())
+            sync()
+
+        btn.config(command=toggle)
+        sync()
+        return wrap
+
+    def _draw_progress_bar(self, _event=None):
+        c = self.progress_canvas
+        w = max(10, c.winfo_width())
+        h = max(8, c.winfo_height())
+        c.delete("all")
+        c.create_rectangle(0, 0, w, h, fill=self.BORDER, outline="")
+        fill_w = int(w * max(0.0, min(100.0, self._progress_pct)) / 100.0)
+        if fill_w > 0:
+            color = self.GREEN if self._progress_done else self.ACCENT
+            c.create_rectangle(0, 0, fill_w, h, fill=color, outline="")
+
     def _build_ui(self):
         style = ttk.Style()
         if "clam" in style.theme_names():
             style.theme_use("clam")
-        style.configure("TFrame", background="#F8FAFC")
-        style.configure("Card.TFrame", background="#FFFFFF")
-        style.configure("TLabel", background="#F8FAFC", foreground="#0F172A")
-        style.configure("Card.TLabel", background="#FFFFFF", foreground="#0F172A")
-        style.configure("Muted.TLabel", background="#FFFFFF", foreground="#64748B")
-        style.configure("Card.TCheckbutton", background="#FFFFFF", foreground="#1E293B")
-        style.configure("Accent.TButton", font=("TkDefaultFont", 10, "bold"), padding=(14, 7))
-        style.configure("TButton", padding=(10, 6))
-        style.configure("Treeview", rowheight=26, font=("TkDefaultFont", 9))
-        style.configure("Treeview.Heading", font=("TkDefaultFont", 9, "bold"))
 
-        main = ttk.Frame(self.root, padding=18)
+        # Clean flat combobox styling
+        style.configure(
+            "Modern.TCombobox",
+            fieldbackground=self.BG_CARD,
+            background=self.BG_SUBTLE,
+            foreground=self.TEXT_PRIMARY,
+            bordercolor=self.BORDER_STRONG,
+            lightcolor=self.BG_CARD,
+            darkcolor=self.BG_CARD,
+            arrowcolor=self.TEXT_SECONDARY,
+            padding=(10, 7),
+            font=(self.ui_font, 10),
+        )
+        style.map(
+            "Modern.TCombobox",
+            fieldbackground=[("readonly", self.BG_CARD)],
+            bordercolor=[("focus", self.ACCENT)],
+        )
+
+        # Clean flat Treeview styling
+        style.configure(
+            "Modern.Treeview",
+            background=self.BG_CARD,
+            foreground=self.TEXT_PRIMARY,
+            fieldbackground=self.BG_CARD,
+            bordercolor=self.BORDER,
+            borderwidth=0,
+            rowheight=30,
+            font=(self.ui_font, 9),
+        )
+        style.configure(
+            "Modern.Treeview.Heading",
+            background=self.BG_SUBTLE,
+            foreground=self.TEXT_SECONDARY,
+            relief="flat",
+            borderwidth=0,
+            padding=(10, 8),
+            font=(self.ui_font, 9, "bold"),
+        )
+        style.map(
+            "Modern.Treeview",
+            background=[("selected", "#DBEAFE")],
+            foreground=[("selected", self.TEXT_PRIMARY)],
+        )
+        style.configure(
+            "Modern.Vertical.TScrollbar",
+            background=self.BORDER_STRONG,
+            troughcolor=self.BG_SUBTLE,
+            bordercolor=self.BG_SUBTLE,
+            arrowcolor=self.TEXT_MUTED,
+            relief="flat",
+        )
+
+        main = tk.Frame(self.root, bg=self.BG_CANVAS, padx=22, pady=18)
         main.pack(fill=tk.BOTH, expand=True)
 
-        # Header
-        header = ttk.Frame(main)
-        header.pack(fill=tk.X, pady=(0, 12))
-        ttk.Label(
-            header,
-            text=f"ВерниФайл v{VERSION}",
-            font=("TkDefaultFont", 17, "bold"),
+        # Top Header Bar
+        header = tk.Frame(main, bg=self.BG_CANVAS)
+        header.pack(fill=tk.X, pady=(0, 14))
+
+        brand_left = tk.Frame(header, bg=self.BG_CANVAS)
+        brand_left.pack(side=tk.LEFT)
+        tk.Label(
+            brand_left,
+            text=f"ВерниФайл",
+            bg=self.BG_CANVAS,
+            fg=self.TEXT_PRIMARY,
+            font=(self.ui_font, 18, "bold"),
         ).pack(side=tk.LEFT)
-        ttk.Label(
+        tk.Label(
+            brand_left,
+            text=f"v{VERSION}",
+            bg=self.ACCENT_SOFT,
+            fg=self.ACCENT_HOVER,
+            font=(self.ui_font, 9, "bold"),
+            padx=8,
+            pady=2,
+        ).pack(side=tk.LEFT, padx=(10, 0), pady=(3, 0))
+
+        tk.Label(
             header,
-            text=f"{self.os_name} · Полностью оффлайн · NTFS MFT + Видео до 64 ГБ + Телефоны",
-            foreground="#475569",
-        ).pack(side=tk.RIGHT, pady=(4, 0))
+            text=f"{self.os_name}  ·  Полностью оффлайн  ·  NTFS MFT + Видео до 64 ГБ + Телефоны",
+            bg=self.BG_CANVAS,
+            fg=self.TEXT_MUTED,
+            font=(self.ui_font, 9),
+        ).pack(side=tk.RIGHT, pady=(6, 0))
 
         # Explicit Completion Checkmark Banner (shown on clean finish)
         self.done_banner = tk.Frame(
-            main, bg="#DCFCE7", highlightbackground="#16A34A", highlightthickness=1
+            main, bg=self.GREEN_BG, highlightbackground=self.GREEN, highlightthickness=1
         )
         self.done_label = tk.Label(
             self.done_banner,
             text="",
-            bg="#DCFCE7",
-            fg="#14532D",
-            font=("TkDefaultFont", 11, "bold"),
-            padx=14,
-            pady=10,
+            bg=self.GREEN_BG,
+            fg=self.GREEN_TEXT,
+            font=(self.ui_font, 10, "bold"),
+            padx=16,
+            pady=12,
             anchor="w",
         )
         self.done_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        ttk.Button(
-            self.done_banner,
-            text="Открыть папку с файлами",
-            command=self.open_output_dir,
-        ).pack(side=tk.RIGHT, padx=12, pady=8)
+        done_open_wrap, _ = self._make_flat_button(
+            self.done_banner, "Открыть папку с файлами", self.open_output_dir, variant="success", padx=14, pady=6
+        )
+        done_open_wrap.pack(side=tk.RIGHT, padx=14, pady=9)
 
-        # Step 1 & 2 Unified Card
-        card = tk.Frame(main, bg="#FFFFFF", highlightbackground="#E2E8F0", highlightthickness=1)
+        # Unified Configuration Card
+        card = tk.Frame(main, bg=self.BG_CARD, highlightbackground=self.BORDER, highlightthickness=1)
         self.main_card = card
-        card.pack(fill=tk.X, pady=(0, 12))
-        inner = ttk.Frame(card, style="Card.TFrame", padding=14)
+        card.pack(fill=tk.X, pady=(0, 14))
+        inner = tk.Frame(card, bg=self.BG_CARD, padx=20, pady=18)
         inner.pack(fill=tk.X)
 
-        ttk.Label(
+        # Step 1: Source picker
+        tk.Label(
             inner,
-            text="1. Подключите флешку, HDD/SSD, карту памяти или телефон и выберите его ниже:",
-            style="Card.TLabel",
-            font=("TkDefaultFont", 10, "bold"),
-        ).pack(anchor="w", pady=(0, 6))
+            text="1. Подключите флешку, HDD/SSD, карту памяти или телефон и выберите носитель",
+            bg=self.BG_CARD,
+            fg=self.TEXT_PRIMARY,
+            font=(self.ui_font, 10, "bold"),
+        ).pack(anchor="w", pady=(0, 8))
 
-        src_row = ttk.Frame(inner, style="Card.TFrame")
+        src_row = tk.Frame(inner, bg=self.BG_CARD)
         src_row.pack(fill=tk.X)
+
         self.source_var = tk.StringVar()
-        self.source_combo = ttk.Combobox(src_row, textvariable=self.source_var, state="normal")
-        self.source_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
-        ttk.Button(src_row, text="Обновить", command=self.refresh_sources_async).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(src_row, text="Папка телефона...", command=self.pick_phone_folder).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(src_row, text="Образ диска...", command=self.pick_image_file).pack(side=tk.LEFT)
+        self.source_combo = ttk.Combobox(
+            src_row, textvariable=self.source_var, style="Modern.TCombobox", font=(self.ui_font, 10)
+        )
+        self.source_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10))
+
+        btn_ref_w, _ = self._make_flat_button(src_row, "Обновить", self.refresh_sources_async, padx=12, pady=6)
+        btn_ref_w.pack(side=tk.LEFT, padx=(0, 8))
+        btn_ph_w, _ = self._make_flat_button(src_row, "Папка телефона", self.pick_phone_folder, padx=12, pady=6)
+        btn_ph_w.pack(side=tk.LEFT, padx=(0, 8))
+        btn_img_w, _ = self._make_flat_button(src_row, "Образ диска", self.pick_image_file, padx=12, pady=6)
+        btn_img_w.pack(side=tk.LEFT)
 
         self.device_hint_var = tk.StringVar(
-            value="Флешки и диски появляются в меню автоматически. Никаких миганий окон."
+            value="Флешки и диски появляются в списке автоматически. Без мигания окон."
         )
-        ttk.Label(inner, textvariable=self.device_hint_var, style="Muted.TLabel", font=("TkDefaultFont", 9)).pack(
-            anchor="w", pady=(5, 10)
-        )
+        tk.Label(
+            inner,
+            textvariable=self.device_hint_var,
+            bg=self.BG_CARD,
+            fg=self.TEXT_MUTED,
+            font=(self.ui_font, 9),
+        ).pack(anchor="w", pady=(6, 14))
 
-        # Categories + Scan Options
-        opts_row = ttk.Frame(inner, style="Card.TFrame")
-        opts_row.pack(fill=tk.X, pady=(0, 10))
-        ttk.Label(opts_row, text="2. Что искать:", style="Card.TLabel", font=("TkDefaultFont", 9, "bold")).pack(
-            side=tk.LEFT, padx=(0, 10)
-        )
+        # Divider
+        tk.Frame(inner, bg=self.BORDER, height=1).pack(fill=tk.X, pady=(0, 14))
+
+        # Step 2: Modern toggle chips instead of retro checkboxes
+        step2_hdr = tk.Frame(inner, bg=self.BG_CARD)
+        step2_hdr.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(
+            step2_hdr,
+            text="2. Что восстанавливать",
+            bg=self.BG_CARD,
+            fg=self.TEXT_PRIMARY,
+            font=(self.ui_font, 10, "bold"),
+        ).pack(side=tk.LEFT)
+
         self.opt_photos = tk.BooleanVar(value=True)
         self.opt_videos = tk.BooleanVar(value=True)
         self.opt_docs = tk.BooleanVar(value=True)
         self.opt_archives = tk.BooleanVar(value=True)
         self.opt_audio = tk.BooleanVar(value=True)
         self.opt_deep = tk.BooleanVar(value=True)
+        self.opt_partials = tk.BooleanVar(value=True)
 
-        ttk.Checkbutton(opts_row, text="Фото", variable=self.opt_photos, style="Card.TCheckbutton").pack(side=tk.LEFT, padx=(0, 10))
-        ttk.Checkbutton(opts_row, text="Видео (до 64 ГБ)", variable=self.opt_videos, style="Card.TCheckbutton").pack(side=tk.LEFT, padx=(0, 10))
-        ttk.Checkbutton(opts_row, text="Документы", variable=self.opt_docs, style="Card.TCheckbutton").pack(side=tk.LEFT, padx=(0, 10))
-        ttk.Checkbutton(opts_row, text="Архивы", variable=self.opt_archives, style="Card.TCheckbutton").pack(side=tk.LEFT, padx=(0, 10))
-        ttk.Checkbutton(opts_row, text="Аудио", variable=self.opt_audio, style="Card.TCheckbutton").pack(side=tk.LEFT, padx=(0, 14))
-        ttk.Checkbutton(opts_row, text="Глубокий поиск (после форматирования)", variable=self.opt_deep, style="Card.TCheckbutton").pack(side=tk.RIGHT)
+        chips_row = tk.Frame(inner, bg=self.BG_CARD)
+        chips_row.pack(fill=tk.X, pady=(0, 14))
 
-        # Output folder row
-        out_label_row = ttk.Frame(inner, style="Card.TFrame")
-        out_label_row.pack(fill=tk.X, pady=(0, 4))
-        ttk.Label(
-            out_label_row,
-            text="3. Куда сохранить (файлы разложатся по папкам Фото/ГГГГ-ММ, Видео/ГГГГ-ММ, Документы):",
-            style="Card.TLabel",
-            font=("TkDefaultFont", 9, "bold"),
-        ).pack(side=tk.LEFT)
+        for lbl, var in [
+            ("Фото", self.opt_photos),
+            ("Видео (до 64 ГБ)", self.opt_videos),
+            ("Документы", self.opt_docs),
+            ("Архивы", self.opt_archives),
+            ("Аудио", self.opt_audio),
+        ]:
+            chip = self._make_toggle_chip(chips_row, lbl, var)
+            chip.pack(side=tk.LEFT, padx=(0, 8))
 
-        out_row = ttk.Frame(inner, style="Card.TFrame")
+        deep_chip = self._make_toggle_chip(chips_row, "Глубокий поиск", self.opt_deep)
+        deep_chip.pack(side=tk.RIGHT)
+        partials_chip = self._make_toggle_chip(chips_row, "Превью и частичные", self.opt_partials)
+        partials_chip.pack(side=tk.RIGHT, padx=(0, 8))
+
+        # Divider
+        tk.Frame(inner, bg=self.BORDER, height=1).pack(fill=tk.X, pady=(0, 14))
+
+        # Step 3: Output directory
+        tk.Label(
+            inner,
+            text="3. Папка для сохранения (на другом диске — разложится по папкам Фото, Видео и датам)",
+            bg=self.BG_CARD,
+            fg=self.TEXT_PRIMARY,
+            font=(self.ui_font, 10, "bold"),
+        ).pack(anchor="w", pady=(0, 8))
+
+        out_row = tk.Frame(inner, bg=self.BG_CARD)
         out_row.pack(fill=tk.X)
         default_out = os.path.join(os.path.expanduser("~"), "VerniFile_v3_Recovered")
         self.out_var = tk.StringVar(value=default_out)
-        ttk.Entry(out_row, textvariable=self.out_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
-        ttk.Button(out_row, text="Выбрать папку...", command=self.pick_output_dir).pack(side=tk.LEFT)
 
-        # Controls + Live Speed/ETA
-        ctrl = ttk.Frame(main)
-        ctrl.pack(fill=tk.X, pady=(0, 8))
+        out_border = tk.Frame(out_row, bg=self.BORDER_STRONG, padx=1, pady=1)
+        out_border.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10))
+        tk.Entry(
+            out_border,
+            textvariable=self.out_var,
+            bg=self.BG_CARD,
+            fg=self.TEXT_PRIMARY,
+            relief="flat",
+            bd=0,
+            font=(self.ui_font, 10),
+            insertbackground=self.ACCENT,
+        ).pack(fill=tk.BOTH, expand=True, padx=10, pady=7)
 
-        self.start_btn = ttk.Button(ctrl, text="Начать восстановление", style="Accent.TButton", command=self.start_scan)
-        self.start_btn.pack(side=tk.LEFT, padx=(0, 8))
+        btn_out_w, _ = self._make_flat_button(out_row, "Выбрать папку...", self.pick_output_dir, padx=14, pady=6)
+        btn_out_w.pack(side=tk.LEFT)
 
-        self.pause_btn = ttk.Button(ctrl, text="Пауза", command=self.toggle_pause, state=tk.DISABLED)
-        self.pause_btn.pack(side=tk.LEFT, padx=(0, 8))
+        # Controls + 4-Column Metric Strip
+        ctrl_bar = tk.Frame(main, bg=self.BG_CANVAS)
+        ctrl_bar.pack(fill=tk.X, pady=(0, 12))
 
-        self.stop_btn = ttk.Button(ctrl, text="Остановить", command=self.stop_scan, state=tk.DISABLED)
-        self.stop_btn.pack(side=tk.LEFT, padx=(0, 8))
-
-        self.open_btn = ttk.Button(ctrl, text="Открыть папку", command=self.open_output_dir, state=tk.DISABLED)
-        self.open_btn.pack(side=tk.LEFT)
-
-        self.metrics_var = tk.StringVar(value="Фото: 0 · Видео: 0 · Документы: 0 · Архивы: 0")
-        ttk.Label(ctrl, textvariable=self.metrics_var, foreground="#334155", font=("TkDefaultFont", 9, "bold")).pack(
-            side=tk.RIGHT
+        start_w, self.start_btn = self._make_flat_button(
+            ctrl_bar, "Начать восстановление", self.start_scan, variant="primary", padx=20, pady=9
         )
+        start_w.pack(side=tk.LEFT, padx=(0, 10))
 
-        # Progress bar & live status line
-        self.progress = ttk.Progressbar(main, mode="determinate", maximum=100)
-        self.progress.pack(fill=tk.X, pady=(0, 4))
-
-        self.status_var = tk.StringVar(value="Готово. Выберите любой носитель и нажмите «Начать восстановление».")
-        ttk.Label(main, textvariable=self.status_var, foreground="#475569", font=("TkDefaultFont", 9)).pack(
-            anchor="w", pady=(0, 8)
+        pause_w, self.pause_btn = self._make_flat_button(
+            ctrl_bar, "Пауза", self.toggle_pause, variant="secondary", padx=14, pady=9
         )
+        pause_w.pack(side=tk.LEFT, padx=(0, 8))
 
-        # Results Treeview with scrollbar
-        table_wrap = ttk.Frame(main)
-        table_wrap.pack(fill=tk.BOTH, expand=True)
+        stop_w, self.stop_btn = self._make_flat_button(
+            ctrl_bar, "Остановить", self.stop_scan, variant="danger", padx=14, pady=9
+        )
+        stop_w.pack(side=tk.LEFT, padx=(0, 8))
+
+        open_w, self.open_btn = self._make_flat_button(
+            ctrl_bar, "Открыть папку", self.open_output_dir, variant="success", padx=14, pady=9
+        )
+        open_w.pack(side=tk.LEFT)
+
+        self._set_btn_enabled(self.pause_btn, False)
+        self._set_btn_enabled(self.stop_btn, False)
+        self._set_btn_enabled(self.open_btn, False)
+
+        # Compact 4-Metric Card on right side of action row
+        metrics_card = tk.Frame(ctrl_bar, bg=self.BG_CARD, highlightbackground=self.BORDER, highlightthickness=1)
+        metrics_card.pack(side=tk.RIGHT)
+        self.metric_vars = {}
+        for idx, (m_key, m_lbl) in enumerate([
+            ("Фото", "Фото"),
+            ("Видео", "Видео"),
+            ("Документы", "Документы"),
+            ("Прочее", "Архивы / Аудио"),
+        ]):
+            if idx > 0:
+                tk.Frame(metrics_card, bg=self.BORDER, width=1).pack(side=tk.LEFT, fill=tk.Y, pady=6)
+            cell = tk.Frame(metrics_card, bg=self.BG_CARD, padx=14, pady=5)
+            cell.pack(side=tk.LEFT)
+            tk.Label(cell, text=m_lbl, bg=self.BG_CARD, fg=self.TEXT_MUTED, font=(self.ui_font, 8)).pack(anchor="w")
+            mv = tk.StringVar(value="0")
+            self.metric_vars[m_key] = mv
+            tk.Label(
+                cell, textvariable=mv, bg=self.BG_CARD, fg=self.TEXT_PRIMARY, font=(self.ui_font, 11, "bold")
+            ).pack(anchor="w")
+
+        # Progress Card (Sleek blue bar + percentage + status)
+        prog_card = tk.Frame(main, bg=self.BG_CARD, highlightbackground=self.BORDER, highlightthickness=1)
+        prog_card.pack(fill=tk.X, pady=(0, 12))
+        prog_in = tk.Frame(prog_card, bg=self.BG_CARD, padx=16, pady=12)
+        prog_in.pack(fill=tk.X)
+
+        prog_top = tk.Frame(prog_in, bg=self.BG_CARD)
+        prog_top.pack(fill=tk.X, pady=(0, 8))
+        self.status_var = tk.StringVar(
+            value="Готово. Выберите любой носитель и нажмите «Начать восстановление»."
+        )
+        tk.Label(
+            prog_top,
+            textvariable=self.status_var,
+            bg=self.BG_CARD,
+            fg=self.TEXT_SECONDARY,
+            font=(self.ui_font, 9),
+            anchor="w",
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        self.pct_var = tk.StringVar(value="0%")
+        tk.Label(
+            prog_top,
+            textvariable=self.pct_var,
+            bg=self.BG_CARD,
+            fg=self.ACCENT,
+            font=(self.ui_font, 10, "bold"),
+        ).pack(side=tk.RIGHT, padx=(10, 0))
+
+        self.progress_canvas = tk.Canvas(
+            prog_in, height=8, bg=self.BORDER, highlightthickness=0, bd=0
+        )
+        self.progress_canvas.pack(fill=tk.X)
+        self.progress_canvas.bind("<Configure>", self._draw_progress_bar)
+
+        # Results Table Card
+        table_card = tk.Frame(main, bg=self.BG_CARD, highlightbackground=self.BORDER, highlightthickness=1)
+        table_card.pack(fill=tk.BOTH, expand=True)
+
         cols = ("folder", "file", "type", "size")
-        self.tree = ttk.Treeview(table_wrap, columns=cols, show="headings", height=12)
-        self.tree.heading("folder", text="Папка")
-        self.tree.heading("file", text="Восстановленный файл")
-        self.tree.heading("type", text="Тип")
-        self.tree.heading("size", text="Размер")
-        self.tree.column("folder", width=180)
-        self.tree.column("file", width=420)
+        self.tree = ttk.Treeview(table_card, columns=cols, show="headings", style="Modern.Treeview")
+        self.tree.heading("folder", text="Папка", anchor="w")
+        self.tree.heading("file", text="Восстановленный файл", anchor="w")
+        self.tree.heading("type", text="Тип", anchor="center")
+        self.tree.heading("size", text="Размер", anchor="e")
+        self.tree.column("folder", width=190, anchor="w")
+        self.tree.column("file", width=460, anchor="w")
         self.tree.column("type", width=90, anchor="center")
-        self.tree.column("size", width=120, anchor="e")
-        sb = ttk.Scrollbar(table_wrap, orient="vertical", command=self.tree.yview)
+        self.tree.column("size", width=130, anchor="e")
+        self.tree.tag_configure("even", background=self.BG_CARD)
+        self.tree.tag_configure("odd", background=self.BG_SUBTLE)
+
+        sb = ttk.Scrollbar(table_card, orient="vertical", command=self.tree.yview, style="Modern.Vertical.TScrollbar")
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
@@ -1654,12 +2308,19 @@ class VerniFileV3App:
         self.pause_event.clear()
         self.is_scanning = True
 
-        self.start_btn.config(state=tk.DISABLED)
-        self.pause_btn.config(state=tk.NORMAL, text="Пауза")
-        self.stop_btn.config(state=tk.NORMAL)
-        self.open_btn.config(state=tk.DISABLED)
-        self.progress.config(value=0)
+        self._row_index = 0
+        self._progress_pct = 0.0
+        self._progress_done = False
+        self.pct_var.set("0%")
+        self._draw_progress_bar()
+
+        self._set_btn_enabled(self.start_btn, False)
+        self._set_btn_enabled(self.pause_btn, True)
+        self.pause_btn.config(text="Пауза")
+        self._set_btn_enabled(self.stop_btn, True)
+        self._set_btn_enabled(self.open_btn, False)
         self._refresh_metrics_label()
+        self.status_var.set("Подключение к носителю и запуск восстановления...")
 
         if src["kind"] == "phone":
             threading.Thread(
@@ -1668,7 +2329,7 @@ class VerniFileV3App:
         else:
             threading.Thread(
                 target=self._disk_worker,
-                args=(src, abs_out, want_cats, start_offset, skip_mft, self.opt_deep.get()),
+                args=(src, abs_out, want_cats, start_offset, skip_mft, self.opt_deep.get(), self.opt_partials.get()),
                 daemon=True,
             ).start()
 
@@ -1682,11 +2343,12 @@ class VerniFileV3App:
         self.root.after(0, self._refresh_metrics_label)
 
     def _refresh_metrics_label(self):
-        self.metrics_var.set(
-            f"Фото: {self.counts['Фото']} · Видео: {self.counts['Видео']} · Документы: {self.counts['Документы']} · Архивы: {self.counts['Архивы']}"
-        )
+        self.metric_vars["Фото"].set(str(self.counts["Фото"]))
+        self.metric_vars["Видео"].set(str(self.counts["Видео"]))
+        self.metric_vars["Документы"].set(str(self.counts["Документы"]))
+        self.metric_vars["Прочее"].set(str(self.counts["Архивы"] + self.counts["Аудио"]))
 
-    def _disk_worker(self, src: dict, out_dir: str, want_cats: set, start_offset: int, skip_mft: bool, run_deep: bool):
+    def _disk_worker(self, src: dict, out_dir: str, want_cats: set, start_offset: int, skip_mft: bool, run_deep: bool, save_partials: bool = True):
         dev = src["device"]
         total_size = int(src.get("size") or 0) or get_source_total_size(dev)
         cur_offset = start_offset
@@ -1711,7 +2373,7 @@ class VerniFileV3App:
 
         while not self.stop_flag.is_set():
             try:
-                with open(dev, "rb") as f:
+                with SectorAlignedReader(dev, total_size=total_size) as f:
                     if total_size == 0:
                         try:
                             f.seek(0, os.SEEK_END)
@@ -1721,6 +2383,9 @@ class VerniFileV3App:
 
                     # STAGE 1: Native NTFS $MFT recovery (real names + fragmented huge videos!)
                     if not mft_done and not self.stop_flag.is_set():
+                        def on_broken():
+                            self.skipped_broken += 1
+
                         scan_ntfs_deleted_mft(
                             f,
                             want_cats,
@@ -1731,6 +2396,8 @@ class VerniFileV3App:
                             on_found,
                             on_status,
                             check_space,
+                            on_broken,
+                            save_partials,
                         )
                         mft_done = True
                         self._save_checkpoint(
@@ -1812,7 +2479,7 @@ class VerniFileV3App:
                                                 pass
                                     carved_end = end_off
 
-                            # 4. Strict JPEG (EXIF date + full segment validation)
+                            # 4. Strict JPEG (EXIF date + full segment validation + EXIF preview rescue!)
                             elif "Фото" in want_cats and b0 == 0xff and pos + 4 <= block_len and block[pos : pos + 3] == b"\xff\xd8\xff":
                                 res = carve_strict_jpeg(f, abs_pos)
                                 if res:
@@ -1826,7 +2493,22 @@ class VerniFileV3App:
                                         on_found(saved_path, "JPG", len(payload), "Фото")
                                     carved_end = end_off
                                 else:
-                                    self.skipped_broken += 1
+                                    saved_preview = False
+                                    if save_partials:
+                                        f.seek(abs_pos)
+                                        sample64k = f.read(65536)
+                                        prev_jpg = extract_embedded_jpeg_preview(sample64k, is_jpeg_source=True)
+                                        if prev_jpg:
+                                            fp = hashlib.md5(prev_jpg[:32] + str(len(prev_jpg)).encode()).hexdigest()
+                                            if fp not in seen_fingerprints and check_space(len(prev_jpg)):
+                                                saved_path = out_path_fn("Фото", "Превью_из_битых", "jpg")
+                                                with open(saved_path, "wb") as wf:
+                                                    wf.write(prev_jpg)
+                                                seen_fingerprints.add(fp)
+                                                on_found(saved_path, "JPG (Превью)", len(prev_jpg), "Фото")
+                                                saved_preview = True
+                                    if not saved_preview:
+                                        self.skipped_broken += 1
 
                             # 5. Strict PNG (CRC32 verified)
                             elif "Фото" in want_cats and b0 == 0x89 and block[pos : pos + 8] == b"\x89PNG\r\n\x1a\n":
@@ -1945,7 +2627,30 @@ class VerniFileV3App:
                 )
                 break
             except OSError:
-                # Cable bumped / drive disconnected -> save checkpoint & silently auto-resume!
+                # Distinguish localized bad sector / EOF read error vs real USB cable disconnect!
+                drive_still_connected = False
+                try:
+                    with SectorAlignedReader(dev, total_size=total_size) as probe:
+                        probe.seek(0)
+                        if probe.read(4096):
+                            drive_still_connected = True
+                except OSError:
+                    drive_still_connected = False
+
+                if drive_still_connected:
+                    if total_size > 0 and cur_offset + 65536 >= total_size:
+                        completed_cleanly = True
+                        self._clear_checkpoint(out_dir)
+                        break
+                    cur_offset += 65536
+                    self.root.after(
+                        0,
+                        self.status_var.set,
+                        f"Пропущен нечитаемый сектор на {format_size(cur_offset)}, продолжаю сканирование...",
+                    )
+                    continue
+
+                # True USB disconnect -> save checkpoint & silently auto-resume when reconnected!
                 self._save_checkpoint(
                     out_dir,
                     {
@@ -1964,9 +2669,9 @@ class VerniFileV3App:
                 while not self.stop_flag.is_set():
                     time.sleep(2.0)
                     try:
-                        with open(dev, "rb") as tf:
-                            tf.seek(cur_offset)
-                            if tf.read(512):
+                        with SectorAlignedReader(dev, total_size=total_size) as tf:
+                            tf.seek(0)
+                            if tf.read(4096):
                                 self.root.after(
                                     0,
                                     self.status_var.set,
@@ -2115,25 +2820,33 @@ class VerniFileV3App:
             pass
 
     def _update_progress(self, pct: float, text: str):
-        self.progress.config(value=pct)
+        self._progress_pct = max(0.0, min(100.0, pct))
+        self.pct_var.set(f"{self._progress_pct:.0f}%")
+        self._draw_progress_bar()
         self.status_var.set(text)
 
     def _add_row(self, folder: str, fname: str, ext: str, size_str: str):
         # Keep Treeview responsive on huge 1 TB drives (cap live rows at 5000 while all files are saved on disk)
         if len(self.tree.get_children()) < 5000:
-            self.tree.insert("", tk.END, values=(folder, fname, ext, size_str))
+            tag = "even" if (self._row_index % 2 == 0) else "odd"
+            self._row_index += 1
+            self.tree.insert("", tk.END, values=(folder, fname, ext, size_str), tags=(tag,))
 
     def _finish_scan(self, scanned: int, completed_cleanly: bool):
         self.is_scanning = False
         self.pause_event.clear()
-        self.start_btn.config(state=tk.NORMAL)
-        self.pause_btn.config(state=tk.DISABLED, text="Пауза")
-        self.stop_btn.config(state=tk.DISABLED)
+        self._set_btn_enabled(self.start_btn, True)
+        self._set_btn_enabled(self.pause_btn, False)
+        self.pause_btn.config(text="Пауза")
+        self._set_btn_enabled(self.stop_btn, False)
         if self.found_count > 0:
-            self.open_btn.config(state=tk.NORMAL)
+            self._set_btn_enabled(self.open_btn, True)
 
         if completed_cleanly:
-            self.progress.config(value=100)
+            self._progress_pct = 100.0
+            self._progress_done = True
+            self.pct_var.set("100%")
+            self._draw_progress_bar()
             self.status_var.set(
                 f"✓ Восстановление завершено · Проверено {format_size(scanned)} · Сохранено: {self.found_count}"
             )
@@ -2148,6 +2861,7 @@ class VerniFileV3App:
 
 
 if __name__ == "__main__":
+    enable_hidpi()
     root = tk.Tk()
     app = VerniFileV3App(root)
     root.mainloop()
