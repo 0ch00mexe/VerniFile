@@ -2537,6 +2537,8 @@ class VerniFileV3App:
         current_read_size = READ_BLOCK_SIZE
         consecutive_bad_reads = 0
         narrow_until_offset = 0
+        last_disconnect_offset = -1
+        same_offset_disconnects = 0
 
         def out_path_fn(category: str, sub: str, ext: str, custom_name: str = ""):
             return self._make_sorted_path(out_dir, category, sub, ext, custom_name)
@@ -2617,6 +2619,8 @@ class VerniFileV3App:
 
                         # Clean read succeeded -> reset bad streak; restore 16 MB turbo once past bad window
                         consecutive_bad_reads = 0
+                        same_offset_disconnects = 0
+                        last_disconnect_offset = -1
                         if current_read_size != READ_BLOCK_SIZE and cur_offset >= narrow_until_offset:
                             current_read_size = READ_BLOCK_SIZE
 
@@ -2890,7 +2894,13 @@ class VerniFileV3App:
                     )
                     continue
 
-                # True USB disconnect -> save checkpoint & silently auto-resume when reconnected!
+                # True USB disconnect OR USB-SATA bridge reset caused by a severe bad sector!
+                if cur_offset == last_disconnect_offset:
+                    same_offset_disconnects += 1
+                else:
+                    last_disconnect_offset = cur_offset
+                    same_offset_disconnects = 1
+
                 self._save_checkpoint(
                     out_dir,
                     {
@@ -2912,11 +2922,32 @@ class VerniFileV3App:
                         with SectorAlignedReader(dev, total_size=total_size) as tf:
                             tf.seek(0)
                             if tf.read(4096):
-                                self.root.after(
-                                    0,
-                                    self.status_var.set,
-                                    f"Диск снова на связи! Продолжаю с {format_size(cur_offset)}...",
-                                )
+                                # If the EXACT SAME offset keeps crashing/resetting the USB controller,
+                                # it is a severe physical bad sector -> narrow once, then skip cleanly past it!
+                                if same_offset_disconnects >= 2:
+                                    if current_read_size > 1 * 1024 * 1024:
+                                        narrow_until_offset = cur_offset + current_read_size
+                                        current_read_size = 1 * 1024 * 1024
+                                        msg = f"Диск на связи! Пробую аккуратно обойти участок {format_size(cur_offset)}..."
+                                    else:
+                                        skip_table = (4 * 1024 * 1024, 16 * 1024 * 1024, 64 * 1024 * 1024, 256 * 1024 * 1024)
+                                        skip_step = skip_table[min(same_offset_disconnects - 2, len(skip_table) - 1)]
+                                        cur_offset += skip_step
+                                        last_disconnect_offset = cur_offset
+                                        self._save_checkpoint(
+                                            out_dir,
+                                            {
+                                                "device": dev,
+                                                "offset": cur_offset,
+                                                "mft_done": mft_done,
+                                                "found_count": self.found_count,
+                                                "file_seq": self.file_seq,
+                                            },
+                                        )
+                                        msg = f"Диск на связи! Пропущен тяжёлый битый участок (+{format_size(skip_step)}), продолжаю с {format_size(cur_offset)}..."
+                                else:
+                                    msg = f"Диск снова на связи! Продолжаю с {format_size(cur_offset)}..."
+                                self.root.after(0, self.status_var.set, msg)
                                 break
                     except OSError:
                         continue
