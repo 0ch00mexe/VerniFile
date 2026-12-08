@@ -2534,6 +2534,9 @@ class VerniFileV3App:
         seen_fingerprints = set()
         t_start = time.monotonic()
         bytes_this_session = 0
+        current_read_size = READ_BLOCK_SIZE
+        consecutive_bad_reads = 0
+        narrow_until_offset = 0
 
         def out_path_fn(category: str, sub: str, ext: str, custom_name: str = ""):
             return self._make_sorted_path(out_dir, category, sub, ext, custom_name)
@@ -2607,10 +2610,15 @@ class VerniFileV3App:
                             time.sleep(0.25)
 
                         f.seek(cur_offset)
-                        block = f.read(READ_BLOCK_SIZE)
+                        block = f.read(current_read_size)
                         if not block:
                             completed_cleanly = True
                             break
+
+                        # Clean read succeeded -> reset bad streak; restore 16 MB turbo once past bad window
+                        consecutive_bad_reads = 0
+                        if current_read_size != READ_BLOCK_SIZE and cur_offset >= narrow_until_offset:
+                            current_read_size = READ_BLOCK_SIZE
 
                         block_len = len(block)
                         jumped_past_block = False
@@ -2635,47 +2643,52 @@ class VerniFileV3App:
                                 carved_end = None
 
                                 # 1. MP4 / MOV / M4V / 3GP / HEIC (up to 64 GB!)
-                                if m_bytes == b"ftyp":
-                                    res = carve_isobmff_64gb(f, abs_pos, out_path_fn, self.stop_flag, check_space, seen_fingerprints)
-                                    if res:
-                                        end_off, ext, fsize, is_photo, _, saved_path = res
-                                        cat = "Фото" if is_photo else "Видео"
-                                        if saved_path:
-                                            if cat in want_cats:
-                                                on_found(saved_path, ext.upper(), fsize, cat)
-                                            else:
-                                                try:
-                                                    os.remove(saved_path)
-                                                except OSError:
-                                                    pass
-                                        carved_end = end_off
+                                try:
+                                    if m_bytes == b"ftyp":
+                                        res = carve_isobmff_64gb(f, abs_pos, out_path_fn, self.stop_flag, check_space, seen_fingerprints)
+                                        if res:
+                                            end_off, ext, fsize, is_photo, _, saved_path = res
+                                            cat = "Фото" if is_photo else "Видео"
+                                            if saved_path:
+                                                if cat in want_cats:
+                                                    on_found(saved_path, ext.upper(), fsize, cat)
+                                                else:
+                                                    try:
+                                                        os.remove(saved_path)
+                                                    except OSError:
+                                                        pass
+                                            carved_end = end_off
 
-                                # 2. MKV / WebM (EBML)
-                                elif m_bytes == b"\x1a\x45\xdf\xa3":
-                                    res = carve_ebml_mkv_webm(f, abs_pos, out_path_fn, self.stop_flag, check_space, seen_fingerprints)
-                                    if res:
-                                        end_off, ext, fsize, saved_path = res
-                                        if saved_path:
-                                            on_found(saved_path, ext.upper(), fsize, "Видео")
-                                        carved_end = end_off
+                                    # 2. MKV / WebM (EBML)
+                                    elif m_bytes == b"\x1a\x45\xdf\xa3":
+                                        res = carve_ebml_mkv_webm(f, abs_pos, out_path_fn, self.stop_flag, check_space, seen_fingerprints)
+                                        if res:
+                                            end_off, ext, fsize, saved_path = res
+                                            if saved_path:
+                                                on_found(saved_path, ext.upper(), fsize, "Видео")
+                                            carved_end = end_off
 
-                                # 3. AVI / WAV / WebP (RIFF)
-                                elif m_bytes == b"RIFF":
-                                    res = carve_riff_media(f, abs_pos, out_path_fn, self.stop_flag, check_space, seen_fingerprints)
-                                    if res:
-                                        end_off, ext, fsize, cat, saved_path = res
-                                        if saved_path:
-                                            if cat in want_cats:
-                                                on_found(saved_path, ext.upper(), fsize, cat)
-                                            else:
-                                                try:
-                                                    os.remove(saved_path)
-                                                except OSError:
-                                                    pass
-                                        carved_end = end_off
+                                    # 3. AVI / WAV / WebP (RIFF)
+                                    elif m_bytes == b"RIFF":
+                                        res = carve_riff_media(f, abs_pos, out_path_fn, self.stop_flag, check_space, seen_fingerprints)
+                                        if res:
+                                            end_off, ext, fsize, cat, saved_path = res
+                                            if saved_path:
+                                                if cat in want_cats:
+                                                    on_found(saved_path, ext.upper(), fsize, cat)
+                                                else:
+                                                    try:
+                                                        os.remove(saved_path)
+                                                    except OSError:
+                                                        pass
+                                            carved_end = end_off
+                                except OSError:
+                                    # Localized bad sector inside one video/media file — skip just that file, never stall!
+                                    carved_end = None
+                                    self.skipped_broken += 1
 
                                 # 4. Strict JPEG (zero-seek in-RAM parse + EXIF preview rescue!)
-                                elif m_bytes[:3] == b"\xff\xd8\xff":
+                                if m_bytes[:3] == b"\xff\xd8\xff":
                                     res = carve_strict_jpeg(f, abs_pos, mem_buf=block, mem_off=pos)
                                     if res:
                                         end_off, payload, date_dir = res
@@ -2834,15 +2847,46 @@ class VerniFileV3App:
                     drive_still_connected = False
 
                 if drive_still_connected:
-                    if total_size > 0 and cur_offset + 65536 >= total_size:
+                    # Smart adaptive bad-sector skip:
+                    # 1) First narrow a failing 16 MB read down to 1 MB once so good data before the bad sector is salvaged.
+                    # 2) On failing 1 MB read, jump AT LEAST past the failing window (1 MB -> 4 MB -> 16 MB -> 64 MB)
+                    #    so we NEVER hit the exact same bad sector 64+ times in a row!
+                    if current_read_size > 1 * 1024 * 1024:
+                        narrow_until_offset = cur_offset + current_read_size
+                        current_read_size = 1 * 1024 * 1024
+                        self.root.after(
+                            0,
+                            self.status_var.set,
+                            f"Обход повреждённого участка на {format_size(cur_offset)}...",
+                        )
+                        continue
+
+                    consecutive_bad_reads += 1
+                    skip_table = (1 * 1024 * 1024, 4 * 1024 * 1024, 16 * 1024 * 1024, 64 * 1024 * 1024)
+                    skip_step = skip_table[min(consecutive_bad_reads - 1, len(skip_table) - 1)]
+
+                    if total_size > 0 and cur_offset + skip_step >= total_size:
                         completed_cleanly = True
                         self._clear_checkpoint(out_dir)
                         break
-                    cur_offset += 65536
+
+                    cur_offset += skip_step
+                    pct = min(99.9, (cur_offset / total_size) * 100.0) if total_size > 0 else 0.0
+                    self._save_checkpoint(
+                        out_dir,
+                        {
+                            "device": dev,
+                            "offset": cur_offset,
+                            "mft_done": mft_done,
+                            "found_count": self.found_count,
+                            "file_seq": self.file_seq,
+                        },
+                    )
                     self.root.after(
                         0,
-                        self.status_var.set,
-                        f"Пропущен нечитаемый сектор на {format_size(cur_offset)}, продолжаю сканирование...",
+                        self._update_progress,
+                        pct,
+                        f"Пропущен нечитаемый участок на {format_size(cur_offset)} (+{format_size(skip_step)}), продолжаю...",
                     )
                     continue
 
