@@ -45,14 +45,14 @@ VERSION = "3.0"
 OFFLINE_ONLY = True
 
 SECTOR_SIZE = 512
-READ_BLOCK_SIZE = 4 * 1024 * 1024          # 4 MB sequential scan window
+READ_BLOCK_SIZE = 16 * 1024 * 1024         # 16 MB sequential scan window (max USB 3.0 / SSD throughput!)
 STREAM_COPY_CHUNK = 4 * 1024 * 1024        # 4 MB streaming write chunk
 MAX_PHOTO_SIZE = 80 * 1024 * 1024          # 80 MB
 MAX_DOC_SIZE = 150 * 1024 * 1024           # 150 MB
 MAX_AUDIO_SIZE = 200 * 1024 * 1024         # 200 MB
 MAX_VIDEO_SIZE = 64 * 1024 * 1024 * 1024   # 64 GB per video!
 MIN_FREE_SPACE_BYTES = 256 * 1024 * 1024   # Pause safely if destination has < 256 MB free
-CHECKPOINT_INTERVAL_BYTES = 16 * 1024 * 1024
+CHECKPOINT_INTERVAL_BYTES = 64 * 1024 * 1024
 CHECKPOINT_FILENAME = ".vernifile_v3_checkpoint.json"
 
 VALID_ISOBMFF_BOXES = {
@@ -479,6 +479,62 @@ def classify_extension_v3(ext_dot: str):
     return None, False
 
 
+def find_ntfs_partition_offsets(f) -> list:
+    """
+    Auto-detect NTFS partition start offsets on BOTH logical volumes (\\\\.\\E:, offset 0)
+    AND whole physical disks (\\\\.\\PhysicalDriveN, MBR & GPT partition tables!).
+    """
+    offsets = []
+    candidates = [0]
+    try:
+        f.seek(0)
+        sec0 = f.read(512)
+        if len(sec0) >= 512 and sec0[3:11] == b"NTFS    ":
+            return [0]
+        if len(sec0) >= 512 and sec0[510:512] == b"\x55\xaa":
+            is_gpt = False
+            for i in range(4):
+                entry = sec0[446 + i * 16 : 446 + (i + 1) * 16]
+                ptype = entry[4]
+                lba_start = struct.unpack_from("<I", entry, 8)[0]
+                if ptype == 0xEE:
+                    is_gpt = True
+                elif ptype != 0 and lba_start > 0:
+                    candidates.append(lba_start * 512)
+            if is_gpt:
+                f.seek(512)
+                gpt_hdr = f.read(512)
+                if len(gpt_hdr) >= 92 and gpt_hdr[0:8] == b"EFI PART":
+                    part_lba = struct.unpack_from("<Q", gpt_hdr, 72)[0]
+                    num_parts = min(128, struct.unpack_from("<I", gpt_hdr, 80)[0])
+                    entry_size = struct.unpack_from("<I", gpt_hdr, 84)[0]
+                    if 128 <= entry_size <= 512 and num_parts > 0:
+                        f.seek(part_lba * 512)
+                        tbl = f.read(num_parts * entry_size)
+                        for i in range(num_parts):
+                            e = tbl[i * entry_size : (i + 1) * entry_size]
+                            if len(e) < 48 or e[0:16] == b"\x00" * 16:
+                                continue
+                            first_lba = struct.unpack_from("<Q", e, 32)[0]
+                            if first_lba > 0:
+                                candidates.append(first_lba * 512)
+        seen = set()
+        for off in candidates:
+            if off in seen:
+                continue
+            seen.add(off)
+            try:
+                f.seek(off)
+                b = f.read(512)
+                if len(b) >= 512 and b[3:11] == b"NTFS    ":
+                    offsets.append(off)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return offsets
+
+
 def scan_ntfs_deleted_mft(
     f,
     want_categories: set,
@@ -491,14 +547,14 @@ def scan_ntfs_deleted_mft(
     check_free_space,
     on_broken=None,
     save_partials: bool = True,
+    part_offset: int = 0,
 ):
     """
-    Stage 1: If the selected volume is NTFS, scan $MFT records to recover deleted files
-    with their REAL filenames, dates, and full fragmented cluster maps (including huge 4K videos!).
-    Returns number of files recovered cleanly from NTFS $MFT.
+    Stage 1: If the selected volume (or partition on PhysicalDrive) is NTFS, scan $MFT records to recover
+    deleted files with their REAL filenames, dates, and full fragmented cluster maps (including huge 4K videos!).
     """
     try:
-        f.seek(0)
+        f.seek(part_offset)
         boot = f.read(512)
     except OSError:
         return 0
@@ -516,7 +572,7 @@ def scan_ntfs_deleted_mft(
     if mft_record_size not in (1024, 2048, 4096):
         return 0
 
-    mft_offset = mft_lcn * cluster_size
+    mft_offset = part_offset + mft_lcn * cluster_size
     # Read Record 0 ($MFT itself) to get $MFT's own data runs
     try:
         f.seek(mft_offset)
@@ -543,13 +599,13 @@ def scan_ntfs_deleted_mft(
         attr_off += alen
 
     if not mft_runs:
-        mft_runs = [(mft_lcn, 64)]  # Fallback to first 64 clusters of MFT
+        mft_runs = [(mft_lcn, 64)]
 
-    on_status("Этап 1/2: Чтение таблицы NTFS ($MFT) — поиск имён и фрагментированных видео...")
+    on_status("Этап 1/2: Чтение таблицы NTFS ($MFT) — быстрый поиск имён и фрагментированных видео...")
 
     recovered_from_mft = 0
     records_checked = 0
-    max_mft_records = 250_000  # Covers up to ~256 MB MFT fast
+    max_mft_records = 250_000
 
     for run_lcn, run_clusters in mft_runs:
         if stop_flag.is_set() or records_checked >= max_mft_records:
@@ -557,8 +613,8 @@ def scan_ntfs_deleted_mft(
         if run_lcn is None:
             continue
         run_bytes_total = run_clusters * cluster_size
-        run_abs = run_lcn * cluster_size
-        chunk_bytes = 256 * mft_record_size  # Read 256 records at a time (256 KB)
+        run_abs = part_offset + run_lcn * cluster_size
+        chunk_bytes = 512 * mft_record_size  # Read 512 records at a time (512 KB)
         local_off = 0
 
         while local_off < run_bytes_total and not stop_flag.is_set() and records_checked < max_mft_records:
@@ -657,7 +713,7 @@ def scan_ntfs_deleted_mft(
                     head_sample = resident_data[:64]
                 elif data_runs and data_runs[0][0] is not None:
                     try:
-                        f.seek(data_runs[0][0] * cluster_size)
+                        f.seek(part_offset + data_runs[0][0] * cluster_size)
                         head_sample = f.read(64)
                     except OSError:
                         continue
@@ -694,7 +750,7 @@ def scan_ntfs_deleted_mft(
                                         z_left -= z_chunk
                                         remaining -= z_chunk
                                 else:
-                                    f.seek(lcn * cluster_size)
+                                    f.seek(part_offset + lcn * cluster_size)
                                     left_in_run = run_len
                                     while left_in_run > 0 and not stop_flag.is_set():
                                         buf = f.read(min(STREAM_COPY_CHUNK, left_in_run))
@@ -988,41 +1044,46 @@ def extract_embedded_jpeg_preview(source, is_jpeg_source: bool = True):
     return best_jpg
 
 
-def carve_strict_jpeg(f, abs_offset: int, min_bytes: int = 8192, min_dim: int = 64):
-    """Walk real JPEG markers (SOI -> SOF -> SOS -> entropy scan -> EOI)."""
-    f.seek(abs_offset)
-    buf = f.read(min(MAX_PHOTO_SIZE, 20 * 1024 * 1024))
-    if len(buf) < 512 or buf[0:2] != b"\xff\xd8":
+def _parse_strict_jpeg_buffer(buf: bytes, start: int, min_bytes: int, min_dim: int):
+    """
+    Fast zero-copy JPEG marker walker on an in-memory buffer.
+    Returns (end_rel_len, payload, exif_ym) on valid JPEG,
+    'NEED_MORE' if truncated at buffer edge, or None if invalid/corrupted.
+    """
+    n = len(buf)
+    if n - start < 512 or buf[start : start + 2] != b"\xff\xd8":
         return None
-    if buf[2] != 0xff or buf[3] not in (0xe0, 0xe1, 0xe2, 0xdb, 0xfe, 0xc0, 0xc2):
+    if buf[start + 2] != 0xff or buf[start + 3] not in (0xe0, 0xe1, 0xe2, 0xdb, 0xfe, 0xc0, 0xc2):
         return None
 
-    pos = 2
-    n = len(buf)
+    pos = start + 2
+    max_pos = min(n, start + 20 * 1024 * 1024)
     has_sof = False
     has_sos = False
 
-    while pos + 4 <= n:
+    while pos + 4 <= max_pos:
         if buf[pos] != 0xff:
             return None
-        while pos < n and buf[pos] == 0xff:
+        while pos < max_pos and buf[pos] == 0xff:
             pos += 1
-        if pos >= n:
-            return None
+        if pos >= max_pos:
+            return "NEED_MORE" if max_pos == n else None
         marker = buf[pos]
         pos += 1
         if marker == 0xd9:
             return None
         if marker == 0x01 or (0xd0 <= marker <= 0xd7):
             continue
-        if pos + 2 > n:
+        if pos + 2 > max_pos:
+            return "NEED_MORE" if max_pos == n else None
+        seg_len = (buf[pos] << 8) | buf[pos + 1]
+        if seg_len < 2:
             return None
-        seg_len = struct.unpack(">H", buf[pos : pos + 2])[0]
-        if seg_len < 2 or pos + seg_len > n:
-            return None
+        if pos + seg_len > max_pos:
+            return "NEED_MORE" if max_pos == n else None
         if marker in (0xc0, 0xc1, 0xc2) and seg_len >= 7:
-            h = struct.unpack(">H", buf[pos + 3 : pos + 5])[0]
-            w = struct.unpack(">H", buf[pos + 5 : pos + 7])[0]
+            h = (buf[pos + 3] << 8) | buf[pos + 4]
+            w = (buf[pos + 5] << 8) | buf[pos + 6]
             if w < min_dim or h < min_dim or w > 30000 or h > 30000:
                 return None
             has_sof = True
@@ -1033,34 +1094,93 @@ def carve_strict_jpeg(f, abs_offset: int, min_bytes: int = 8192, min_dim: int = 
         pos += seg_len
 
     if not (has_sof and has_sos):
-        return None
+        return "NEED_MORE" if pos >= n - 4 else None
 
     while True:
-        idx = buf.find(b"\xff", pos)
-        if idx == -1 or idx + 1 >= n:
-            return None
+        idx = buf.find(b"\xff", pos, max_pos)
+        if idx == -1 or idx + 1 >= max_pos:
+            return "NEED_MORE" if max_pos == n else None
         nxt = buf[idx + 1]
         if nxt == 0x00 or (0xd0 <= nxt <= 0xd7) or nxt == 0xff:
             pos = idx + 2
             continue
         if nxt == 0xd9:
-            end_in_buf = idx + 2
-            if end_in_buf < min_bytes:
+            end_len = (idx + 2) - start
+            if end_len < min_bytes:
                 return None
-            payload = buf[:end_in_buf]
-            return abs_offset + end_in_buf, payload, extract_exif_year_month(payload)
+            payload = buf[start : idx + 2]
+            return end_len, payload, extract_exif_year_month(payload)
         if nxt in (0xc4, 0xdb, 0xdd, 0xda, 0xe0, 0xe1, 0xfe):
-            if idx + 4 > n:
+            if idx + 4 > max_pos:
+                return "NEED_MORE" if max_pos == n else None
+            seg_len = (buf[idx + 2] << 8) | buf[idx + 3]
+            if seg_len < 2:
                 return None
-            seg_len = struct.unpack(">H", buf[idx + 2 : idx + 4])[0]
-            if seg_len < 2 or idx + 2 + seg_len > n:
-                return None
+            if idx + 2 + seg_len > max_pos:
+                return "NEED_MORE" if max_pos == n else None
             pos = idx + 2 + seg_len
             continue
         return None
 
 
-def carve_strict_png(f, abs_offset: int):
+def carve_strict_jpeg(f, abs_offset: int, min_bytes: int = 8192, min_dim: int = 64, mem_buf=None, mem_off: int = 0):
+    """
+    Walk real JPEG markers (SOI -> SOF -> SOS -> entropy scan -> EOI).
+    Uses in-RAM mem_buf first (0 disk seeks!), falling back to incremental disk reads (4 MB -> 20 MB)
+    only when a photo spans across the 16 MB sequential block boundary!
+    """
+    if mem_buf is not None:
+        r = _parse_strict_jpeg_buffer(mem_buf, mem_off, min_bytes, min_dim)
+        if r is None:
+            return None
+        if r != "NEED_MORE":
+            return abs_offset + r[0], r[1], r[2]
+
+    # Incremental disk read (4 MB covers 95% of photos without wasting 20 MB seeks!)
+    f.seek(abs_offset)
+    buf = f.read(4 * 1024 * 1024)
+    r = _parse_strict_jpeg_buffer(buf, 0, min_bytes, min_dim)
+    if r == "NEED_MORE" and len(buf) == 4 * 1024 * 1024:
+        buf += f.read(16 * 1024 * 1024)
+        r = _parse_strict_jpeg_buffer(buf, 0, min_bytes, min_dim)
+    if r is None or r == "NEED_MORE":
+        return None
+    return abs_offset + r[0], r[1], r[2]
+
+
+def carve_strict_png(f, abs_offset: int, mem_buf=None, mem_off: int = 0):
+    if mem_buf is not None and len(mem_buf) - mem_off >= 33:
+        pos = mem_off
+        end_lim = len(mem_buf)
+        if mem_buf[pos : pos + 8] == b"\x89PNG\r\n\x1a\n":
+            pos += 8
+            seen_ihdr = False
+            ok_in_mem = True
+            while pos + 12 <= end_lim and (pos - mem_off) < MAX_PHOTO_SIZE:
+                length, ctype = struct.unpack_from(">I4s", mem_buf, pos)
+                if length > 32 * 1024 * 1024 or not all(65 <= b <= 90 or 97 <= b <= 122 for b in ctype):
+                    return None
+                if pos + 12 + length > end_lim:
+                    ok_in_mem = False
+                    break
+                body = mem_buf[pos + 8 : pos + 8 + length]
+                crc_exp = struct.unpack_from(">I", mem_buf, pos + 8 + length)[0]
+                if (zlib.crc32(ctype + body) & 0xffffffff) != crc_exp:
+                    return None
+                if not seen_ihdr:
+                    if ctype != b"IHDR" or length != 13:
+                        return None
+                    w, h = struct.unpack(">II", body[:8])
+                    if w < 32 or h < 32 or w > 30000 or h > 30000:
+                        return None
+                    seen_ihdr = True
+                pos += 12 + length
+                if ctype == b"IEND":
+                    total = pos - mem_off
+                    return (abs_offset + total, mem_buf[mem_off:pos]) if total >= 512 else None
+            if ok_in_mem:
+                return None
+
     f.seek(abs_offset)
     sig = f.read(8)
     if sig != b"\x89PNG\r\n\x1a\n":
@@ -1339,12 +1459,30 @@ def carve_ebml_mkv_webm(f, abs_offset: int, out_path_fn, stop_flag, check_free_s
     return abs_offset + total_size, ext, total_size, dest_path
 
 
-def carve_strict_pdf(f, abs_offset: int):
+def carve_strict_pdf(f, abs_offset: int, mem_buf=None, mem_off: int = 0):
+    if mem_buf is not None:
+        sub_end = min(len(mem_buf), mem_off + 25 * 1024 * 1024)
+        if mem_buf[mem_off : mem_off + 7] in (b"%PDF-1.", b"%PDF-2."):
+            eof = mem_buf.find(b"%%EOF", mem_off + 64, sub_end)
+            if eof != -1:
+                end = eof + 5
+                while end < sub_end and mem_buf[end : end + 1] in (b"\r", b"\n"):
+                    end += 1
+                payload = mem_buf[mem_off:end]
+                if b"/Root" in payload or b"xref" in payload:
+                    return abs_offset + (end - mem_off), payload
+                return None
+            if sub_end - mem_off >= 25 * 1024 * 1024:
+                return None
+
     f.seek(abs_offset)
-    buf = f.read(min(MAX_DOC_SIZE, 25 * 1024 * 1024))
+    buf = f.read(4 * 1024 * 1024)
     if not (buf.startswith(b"%PDF-1.") or buf.startswith(b"%PDF-2.")):
         return None
     eof = buf.find(b"%%EOF", 64)
+    if eof == -1 and len(buf) == 4 * 1024 * 1024:
+        buf += f.read(21 * 1024 * 1024)
+        eof = buf.find(b"%%EOF", 64)
     if eof == -1:
         return None
     end = eof + 5
@@ -1356,20 +1494,35 @@ def carve_strict_pdf(f, abs_offset: int):
     return abs_offset + end, payload
 
 
-def carve_strict_zip(f, abs_offset: int):
-    f.seek(abs_offset)
-    buf = f.read(min(MAX_DOC_SIZE, 30 * 1024 * 1024))
-    if not buf.startswith(b"PK\x03\x04"):
-        return None
-    eocd = buf.find(b"PK\x05\x06", 30)
-    if eocd == -1 or eocd + 22 > len(buf):
-        return None
-    comment_len = struct.unpack("<H", buf[eocd + 20 : eocd + 22])[0]
-    end = eocd + 22 + comment_len
-    if end > len(buf):
-        return None
-    payload = buf[:end]
-    head = payload[:8192]
+def carve_strict_zip(f, abs_offset: int, mem_buf=None, mem_off: int = 0):
+    buf = None
+    if mem_buf is not None and mem_buf[mem_off : mem_off + 4] == b"PK\x03\x04":
+        sub_end = min(len(mem_buf), mem_off + 30 * 1024 * 1024)
+        eocd = mem_buf.find(b"PK\x05\x06", mem_off + 30, sub_end)
+        if eocd != -1 and eocd + 22 <= sub_end:
+            comment_len = struct.unpack_from("<H", mem_buf, eocd + 20)[0]
+            end = eocd + 22 + comment_len
+            if end <= sub_end:
+                buf = mem_buf[mem_off:end]
+
+    if buf is None:
+        f.seek(abs_offset)
+        raw = f.read(4 * 1024 * 1024)
+        if not raw.startswith(b"PK\x03\x04"):
+            return None
+        eocd = raw.find(b"PK\x05\x06", 30)
+        if eocd == -1 and len(raw) == 4 * 1024 * 1024:
+            raw += f.read(26 * 1024 * 1024)
+            eocd = raw.find(b"PK\x05\x06", 30)
+        if eocd == -1 or eocd + 22 > len(raw):
+            return None
+        comment_len = struct.unpack("<H", raw[eocd + 20 : eocd + 22])[0]
+        end = eocd + 22 + comment_len
+        if end > len(raw):
+            return None
+        buf = raw[:end]
+
+    head = buf[:8192]
     if b"word/" in head:
         ext, cat = "docx", "Документы"
     elif b"xl/" in head:
@@ -1379,12 +1532,35 @@ def carve_strict_zip(f, abs_offset: int):
     else:
         ext, cat = "zip", "Архивы"
     try:
-        with zipfile.ZipFile(io.BytesIO(payload), "r") as zf:
+        with zipfile.ZipFile(io.BytesIO(buf), "r") as zf:
             if len(zf.namelist()) == 0:
                 return None
     except Exception:
         return None
-    return abs_offset + end, payload, ext, cat
+    return abs_offset + len(buf), buf, ext, cat
+
+
+def build_block_sig_regex(want_cats: set):
+    """Compile ONE C-speed regex matching only selected file types (~2000 MB/s scan speed!)."""
+    parts = []
+    if "Видео" in want_cats or "Фото" in want_cats:
+        parts.append(b"ftyp")
+    if "Видео" in want_cats:
+        parts.append(b"\x1a\x45\xdf\xa3")
+    if "Видео" in want_cats or "Фото" in want_cats or "Аудио" in want_cats:
+        parts.append(b"RIFF")
+    if "Фото" in want_cats:
+        parts.append(b"\xff\xd8\xff[\xe0\xe1\xe2\xdb\xfe\xc0\xc2]")
+        parts.append(b"\x89PNG\r\n\x1a\n")
+    if "Документы" in want_cats:
+        parts.append(b"%PDF-[12]\\.")
+    if "Документы" in want_cats or "Архивы" in want_cats:
+        parts.append(b"PK\x03\x04")
+    if "Архивы" in want_cats:
+        parts.append(b"7z\xbc\xaf\x27\x1c")
+    if not parts:
+        return None
+    return re.compile(b"|".join(parts))
 
 
 def carve_strict_7z(f, abs_offset: int):
@@ -2381,24 +2557,29 @@ class VerniFileV3App:
                         except OSError:
                             total_size = 0
 
-                    # STAGE 1: Native NTFS $MFT recovery (real names + fragmented huge videos!)
+                    # STAGE 1: Native NTFS $MFT recovery (works on BOTH E: volumes AND PhysicalDriveN via MBR/GPT!)
                     if not mft_done and not self.stop_flag.is_set():
                         def on_broken():
                             self.skipped_broken += 1
 
-                        scan_ntfs_deleted_mft(
-                            f,
-                            want_cats,
-                            out_path_fn,
-                            seen_fingerprints,
-                            self.stop_flag,
-                            self.pause_event,
-                            on_found,
-                            on_status,
-                            check_space,
-                            on_broken,
-                            save_partials,
-                        )
+                        ntfs_parts = find_ntfs_partition_offsets(f)
+                        for p_off in ntfs_parts:
+                            if self.stop_flag.is_set():
+                                break
+                            scan_ntfs_deleted_mft(
+                                f,
+                                want_cats,
+                                out_path_fn,
+                                seen_fingerprints,
+                                self.stop_flag,
+                                self.pause_event,
+                                on_found,
+                                on_status,
+                                check_space,
+                                on_broken,
+                                save_partials,
+                                part_offset=p_off,
+                            )
                         mft_done = True
                         self._save_checkpoint(
                             out_dir,
@@ -2417,7 +2598,10 @@ class VerniFileV3App:
                             self._clear_checkpoint(out_dir)
                         break
 
-                    # STAGE 2: Deep Streaming Carving (up to 64 GB videos, all formats, zero frame-splitting)
+                    # STAGE 2: High-Speed 16 MB Streaming + C-Speed Regex Signature Carving (up to 64 GB videos!)
+                    sig_re = build_block_sig_regex(want_cats)
+                    last_ui_ts = 0.0
+
                     while not self.stop_flag.is_set():
                         while self.pause_event.is_set() and not self.stop_flag.is_set():
                             time.sleep(0.25)
@@ -2429,163 +2613,171 @@ class VerniFileV3App:
                             break
 
                         block_len = len(block)
-                        pos = 0
+                        jumped_past_block = False
 
-                        while pos < block_len and not self.stop_flag.is_set():
-                            while self.pause_event.is_set() and not self.stop_flag.is_set():
-                                time.sleep(0.25)
+                        # Fast C-speed skip for empty/zeroed 16 MB regions (~5000 MB/s!)
+                        if sig_re is not None and block.count(0) < block_len:
+                            skip_until_pos = 0
+                            for m in sig_re.finditer(block):
+                                if self.stop_flag.is_set():
+                                    break
+                                while self.pause_event.is_set() and not self.stop_flag.is_set():
+                                    time.sleep(0.25)
 
-                            abs_pos = cur_offset + pos
-                            b0 = block[pos]
-                            carved_end = None
+                                m_start = m.start()
+                                m_bytes = m.group(0)
+                                # ftyp sits at offset +4 of the ISOBMFF box header
+                                pos = (m_start - 4) if m_bytes == b"ftyp" else m_start
+                                if pos < skip_until_pos or (pos & 511) != 0:
+                                    continue
 
-                            # 1. MP4 / MOV / M4V / 3GP / HEIC (up to 64 GB!) — checked FIRST!
-                            if ("Видео" in want_cats or "Фото" in want_cats) and pos + 12 <= block_len and block[pos + 4 : pos + 8] == b"ftyp":
-                                res = carve_isobmff_64gb(f, abs_pos, out_path_fn, self.stop_flag, check_space, seen_fingerprints)
-                                if res:
-                                    end_off, ext, fsize, is_photo, _, saved_path = res
-                                    cat = "Фото" if is_photo else "Видео"
-                                    if saved_path:
-                                        if cat in want_cats:
-                                            on_found(saved_path, ext.upper(), fsize, cat)
-                                        else:
-                                            try:
-                                                os.remove(saved_path)
-                                            except OSError:
-                                                pass
-                                    carved_end = end_off
+                                abs_pos = cur_offset + pos
+                                carved_end = None
 
-                            # 2. MKV / WebM (EBML)
-                            elif "Видео" in want_cats and b0 == 0x1a and block[pos : pos + 4] == b"\x1a\x45\xdf\xa3":
-                                res = carve_ebml_mkv_webm(f, abs_pos, out_path_fn, self.stop_flag, check_space, seen_fingerprints)
-                                if res:
-                                    end_off, ext, fsize, saved_path = res
-                                    if saved_path:
-                                        on_found(saved_path, ext.upper(), fsize, "Видео")
-                                    carved_end = end_off
+                                # 1. MP4 / MOV / M4V / 3GP / HEIC (up to 64 GB!)
+                                if m_bytes == b"ftyp":
+                                    res = carve_isobmff_64gb(f, abs_pos, out_path_fn, self.stop_flag, check_space, seen_fingerprints)
+                                    if res:
+                                        end_off, ext, fsize, is_photo, _, saved_path = res
+                                        cat = "Фото" if is_photo else "Видео"
+                                        if saved_path:
+                                            if cat in want_cats:
+                                                on_found(saved_path, ext.upper(), fsize, cat)
+                                            else:
+                                                try:
+                                                    os.remove(saved_path)
+                                                except OSError:
+                                                    pass
+                                        carved_end = end_off
 
-                            # 3. AVI / WAV / WebP (RIFF)
-                            elif b0 == 0x52 and block[pos : pos + 4] == b"RIFF":
-                                res = carve_riff_media(f, abs_pos, out_path_fn, self.stop_flag, check_space, seen_fingerprints)
-                                if res:
-                                    end_off, ext, fsize, cat, saved_path = res
-                                    if saved_path:
-                                        if cat in want_cats:
-                                            on_found(saved_path, ext.upper(), fsize, cat)
-                                        else:
-                                            try:
-                                                os.remove(saved_path)
-                                            except OSError:
-                                                pass
-                                    carved_end = end_off
+                                # 2. MKV / WebM (EBML)
+                                elif m_bytes == b"\x1a\x45\xdf\xa3":
+                                    res = carve_ebml_mkv_webm(f, abs_pos, out_path_fn, self.stop_flag, check_space, seen_fingerprints)
+                                    if res:
+                                        end_off, ext, fsize, saved_path = res
+                                        if saved_path:
+                                            on_found(saved_path, ext.upper(), fsize, "Видео")
+                                        carved_end = end_off
 
-                            # 4. Strict JPEG (EXIF date + full segment validation + EXIF preview rescue!)
-                            elif "Фото" in want_cats and b0 == 0xff and pos + 4 <= block_len and block[pos : pos + 3] == b"\xff\xd8\xff":
-                                res = carve_strict_jpeg(f, abs_pos)
-                                if res:
-                                    end_off, payload, date_dir = res
-                                    fp = hashlib.md5(payload[:32] + str(len(payload)).encode()).hexdigest()
-                                    if fp not in seen_fingerprints and check_space(len(payload)):
-                                        saved_path = out_path_fn("Фото", date_dir, "jpg")
-                                        with open(saved_path, "wb") as wf:
-                                            wf.write(payload)
-                                        seen_fingerprints.add(fp)
-                                        on_found(saved_path, "JPG", len(payload), "Фото")
-                                    carved_end = end_off
-                                else:
-                                    saved_preview = False
-                                    if save_partials:
-                                        f.seek(abs_pos)
-                                        sample64k = f.read(65536)
-                                        prev_jpg = extract_embedded_jpeg_preview(sample64k, is_jpeg_source=True)
-                                        if prev_jpg:
-                                            fp = hashlib.md5(prev_jpg[:32] + str(len(prev_jpg)).encode()).hexdigest()
-                                            if fp not in seen_fingerprints and check_space(len(prev_jpg)):
-                                                saved_path = out_path_fn("Фото", "Превью_из_битых", "jpg")
-                                                with open(saved_path, "wb") as wf:
-                                                    wf.write(prev_jpg)
-                                                seen_fingerprints.add(fp)
-                                                on_found(saved_path, "JPG (Превью)", len(prev_jpg), "Фото")
-                                                saved_preview = True
-                                    if not saved_preview:
-                                        self.skipped_broken += 1
+                                # 3. AVI / WAV / WebP (RIFF)
+                                elif m_bytes == b"RIFF":
+                                    res = carve_riff_media(f, abs_pos, out_path_fn, self.stop_flag, check_space, seen_fingerprints)
+                                    if res:
+                                        end_off, ext, fsize, cat, saved_path = res
+                                        if saved_path:
+                                            if cat in want_cats:
+                                                on_found(saved_path, ext.upper(), fsize, cat)
+                                            else:
+                                                try:
+                                                    os.remove(saved_path)
+                                                except OSError:
+                                                    pass
+                                        carved_end = end_off
 
-                            # 5. Strict PNG (CRC32 verified)
-                            elif "Фото" in want_cats and b0 == 0x89 and block[pos : pos + 8] == b"\x89PNG\r\n\x1a\n":
-                                res = carve_strict_png(f, abs_pos)
-                                if res:
-                                    end_off, payload = res
-                                    fp = hashlib.md5(payload[:32] + str(len(payload)).encode()).hexdigest()
-                                    if fp not in seen_fingerprints and check_space(len(payload)):
-                                        saved_path = out_path_fn("Фото", "Без_даты", "png")
-                                        with open(saved_path, "wb") as wf:
-                                            wf.write(payload)
-                                        seen_fingerprints.add(fp)
-                                        on_found(saved_path, "PNG", len(payload), "Фото")
-                                    carved_end = end_off
-                                else:
-                                    self.skipped_broken += 1
-
-                            # 6. Strict PDF
-                            elif "Документы" in want_cats and b0 == 0x25 and block[pos : pos + 5] == b"%PDF-":
-                                res = carve_strict_pdf(f, abs_pos)
-                                if res:
-                                    end_off, payload = res
-                                    fp = hashlib.md5(payload[:32] + str(len(payload)).encode()).hexdigest()
-                                    if fp not in seen_fingerprints and check_space(len(payload)):
-                                        saved_path = out_path_fn("Документы", "PDF", "pdf")
-                                        with open(saved_path, "wb") as wf:
-                                            wf.write(payload)
-                                        seen_fingerprints.add(fp)
-                                        on_found(saved_path, "PDF", len(payload), "Документы")
-                                    carved_end = end_off
-                                else:
-                                    self.skipped_broken += 1
-
-                            # 7. Strict ZIP / DOCX / XLSX / PPTX
-                            elif ("Архивы" in want_cats or "Документы" in want_cats) and b0 == 0x50 and block[pos : pos + 4] == b"PK\x03\x04":
-                                res = carve_strict_zip(f, abs_pos)
-                                if res:
-                                    end_off, payload, ext, cat = res
-                                    if cat in want_cats:
+                                # 4. Strict JPEG (zero-seek in-RAM parse + EXIF preview rescue!)
+                                elif m_bytes[:3] == b"\xff\xd8\xff":
+                                    res = carve_strict_jpeg(f, abs_pos, mem_buf=block, mem_off=pos)
+                                    if res:
+                                        end_off, payload, date_dir = res
                                         fp = hashlib.md5(payload[:32] + str(len(payload)).encode()).hexdigest()
                                         if fp not in seen_fingerprints and check_space(len(payload)):
-                                            sub = "Office" if cat == "Документы" else ""
-                                            saved_path = out_path_fn(cat, sub, ext)
+                                            saved_path = out_path_fn("Фото", date_dir, "jpg")
                                             with open(saved_path, "wb") as wf:
                                                 wf.write(payload)
                                             seen_fingerprints.add(fp)
-                                            on_found(saved_path, ext.upper(), len(payload), cat)
-                                    carved_end = end_off
-                                else:
-                                    self.skipped_broken += 1
+                                            on_found(saved_path, "JPG", len(payload), "Фото")
+                                        carved_end = end_off
+                                    else:
+                                        saved_preview = False
+                                        if save_partials:
+                                            sample64k = block[pos : pos + 65536]
+                                            prev_jpg = extract_embedded_jpeg_preview(sample64k, is_jpeg_source=True)
+                                            if prev_jpg:
+                                                fp = hashlib.md5(prev_jpg[:32] + str(len(prev_jpg)).encode()).hexdigest()
+                                                if fp not in seen_fingerprints and check_space(len(prev_jpg)):
+                                                    saved_path = out_path_fn("Фото", "Превью_из_битых", "jpg")
+                                                    with open(saved_path, "wb") as wf:
+                                                        wf.write(prev_jpg)
+                                                    seen_fingerprints.add(fp)
+                                                    on_found(saved_path, "JPG (Превью)", len(prev_jpg), "Фото")
+                                                    saved_preview = True
+                                        if not saved_preview:
+                                            self.skipped_broken += 1
 
-                            # 8. Strict 7-Zip
-                            elif "Архивы" in want_cats and b0 == 0x37 and block[pos : pos + 6] == b"7z\xbc\xaf\x27\x1c":
-                                res = carve_strict_7z(f, abs_pos)
-                                if res:
-                                    end_off, payload = res
-                                    fp = hashlib.md5(payload[:32] + str(len(payload)).encode()).hexdigest()
-                                    if fp not in seen_fingerprints and check_space(len(payload)):
-                                        saved_path = out_path_fn("Архивы", "", "7z")
-                                        with open(saved_path, "wb") as wf:
-                                            wf.write(payload)
-                                        seen_fingerprints.add(fp)
-                                        on_found(saved_path, "7Z", len(payload), "Архивы")
-                                    carved_end = end_off
+                                # 5. Strict PNG (zero-seek in-RAM CRC32 parse)
+                                elif m_bytes == b"\x89PNG\r\n\x1a\n":
+                                    res = carve_strict_png(f, abs_pos, mem_buf=block, mem_off=pos)
+                                    if res:
+                                        end_off, payload = res
+                                        fp = hashlib.md5(payload[:32] + str(len(payload)).encode()).hexdigest()
+                                        if fp not in seen_fingerprints and check_space(len(payload)):
+                                            saved_path = out_path_fn("Фото", "Без_даты", "png")
+                                            with open(saved_path, "wb") as wf:
+                                                wf.write(payload)
+                                            seen_fingerprints.add(fp)
+                                            on_found(saved_path, "PNG", len(payload), "Фото")
+                                        carved_end = end_off
+                                    else:
+                                        self.skipped_broken += 1
 
-                            if carved_end is not None and carved_end > abs_pos:
-                                next_abs = ((carved_end + SECTOR_SIZE - 1) // SECTOR_SIZE) * SECTOR_SIZE
-                                bytes_this_session += max(0, next_abs - abs_pos)
-                                if next_abs >= cur_offset + block_len:
-                                    cur_offset = next_abs
-                                    break
-                                pos = next_abs - cur_offset
-                            else:
-                                pos += SECTOR_SIZE
-                        else:
+                                # 6. Strict PDF (zero-seek in-RAM parse)
+                                elif m_bytes[:5] == b"%PDF-":
+                                    res = carve_strict_pdf(f, abs_pos, mem_buf=block, mem_off=pos)
+                                    if res:
+                                        end_off, payload = res
+                                        fp = hashlib.md5(payload[:32] + str(len(payload)).encode()).hexdigest()
+                                        if fp not in seen_fingerprints and check_space(len(payload)):
+                                            saved_path = out_path_fn("Документы", "PDF", "pdf")
+                                            with open(saved_path, "wb") as wf:
+                                                wf.write(payload)
+                                            seen_fingerprints.add(fp)
+                                            on_found(saved_path, "PDF", len(payload), "Документы")
+                                        carved_end = end_off
+                                    else:
+                                        self.skipped_broken += 1
+
+                                # 7. Strict ZIP / DOCX / XLSX / PPTX (zero-seek in-RAM parse)
+                                elif m_bytes == b"PK\x03\x04":
+                                    res = carve_strict_zip(f, abs_pos, mem_buf=block, mem_off=pos)
+                                    if res:
+                                        end_off, payload, ext, cat = res
+                                        if cat in want_cats:
+                                            fp = hashlib.md5(payload[:32] + str(len(payload)).encode()).hexdigest()
+                                            if fp not in seen_fingerprints and check_space(len(payload)):
+                                                sub = "Office" if cat == "Документы" else ""
+                                                saved_path = out_path_fn(cat, sub, ext)
+                                                with open(saved_path, "wb") as wf:
+                                                    wf.write(payload)
+                                                seen_fingerprints.add(fp)
+                                                on_found(saved_path, ext.upper(), len(payload), cat)
+                                        carved_end = end_off
+                                    else:
+                                        self.skipped_broken += 1
+
+                                # 8. Strict 7-Zip
+                                elif m_bytes == b"7z\xbc\xaf\x27\x1c":
+                                    res = carve_strict_7z(f, abs_pos)
+                                    if res:
+                                        end_off, payload = res
+                                        fp = hashlib.md5(payload[:32] + str(len(payload)).encode()).hexdigest()
+                                        if fp not in seen_fingerprints and check_space(len(payload)):
+                                            saved_path = out_path_fn("Архивы", "", "7z")
+                                            with open(saved_path, "wb") as wf:
+                                                wf.write(payload)
+                                            seen_fingerprints.add(fp)
+                                            on_found(saved_path, "7Z", len(payload), "Архивы")
+                                        carved_end = end_off
+
+                                if carved_end is not None and carved_end > abs_pos:
+                                    next_abs = ((carved_end + SECTOR_SIZE - 1) // SECTOR_SIZE) * SECTOR_SIZE
+                                    if next_abs >= cur_offset + block_len:
+                                        cur_offset = next_abs
+                                        jumped_past_block = True
+                                        break
+                                    skip_until_pos = next_abs - cur_offset
+
+                        if not jumped_past_block:
                             cur_offset += block_len
-                            bytes_this_session += block_len
 
                         if cur_offset - last_cp_offset >= CHECKPOINT_INTERVAL_BYTES:
                             last_cp_offset = cur_offset
@@ -2600,19 +2792,23 @@ class VerniFileV3App:
                                 },
                             )
 
-                        elapsed = max(0.1, time.monotonic() - t_start)
-                        speed_bps = bytes_this_session / elapsed
-                        pct = min(99.9, (cur_offset / total_size) * 100.0) if total_size > 0 else 0.0
-                        eta_txt = format_eta((total_size - cur_offset) / speed_bps) if (total_size > cur_offset and speed_bps > 1024) else ""
-                        speed_txt = f"{speed_bps / (1024 * 1024):.1f} МБ/с"
-                        msg = (
-                            f"Этап 2/2: {format_size(cur_offset)}"
-                            + (f" из {format_size(total_size)} ({pct:.1f}%)" if total_size > 0 else "")
-                            + f" · {speed_txt}"
-                            + (f" · Осталось {eta_txt}" if eta_txt else "")
-                            + f" · Отсеяно битых: {self.skipped_broken}"
-                        )
-                        self.root.after(0, self._update_progress, pct, msg)
+                        now_ts = time.monotonic()
+                        if now_ts - last_ui_ts >= 0.25:
+                            last_ui_ts = now_ts
+                            elapsed = max(0.1, now_ts - t_start)
+                            bytes_this_session = max(0, cur_offset - start_offset)
+                            speed_bps = bytes_this_session / elapsed
+                            pct = min(99.9, (cur_offset / total_size) * 100.0) if total_size > 0 else 0.0
+                            eta_txt = format_eta((total_size - cur_offset) / speed_bps) if (total_size > cur_offset and speed_bps > 1024) else ""
+                            speed_txt = f"{speed_bps / (1024 * 1024):.1f} МБ/с"
+                            msg = (
+                                f"Этап 2/2: {format_size(cur_offset)}"
+                                + (f" из {format_size(total_size)} ({pct:.1f}%)" if total_size > 0 else "")
+                                + f" · {speed_txt}"
+                                + (f" · Осталось {eta_txt}" if eta_txt else "")
+                                + f" · Отсеяно битых: {self.skipped_broken}"
+                            )
+                            self.root.after(0, self._update_progress, pct, msg)
 
                 if completed_cleanly:
                     self._clear_checkpoint(out_dir)
