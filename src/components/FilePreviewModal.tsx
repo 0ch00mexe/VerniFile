@@ -79,7 +79,8 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
 
   if (!file) return null;
 
-  const isImage = ['png', 'jpg', 'gif', 'svg'].includes(file.extension);
+  const isImage = ['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp'].includes(file.extension);
+  const isVideo = ['mp4', 'mov', 'webm'].includes(file.extension);
   const isText = ['txt', 'json'].includes(file.extension);
   const isPdf = file.extension === 'pdf';
 
@@ -103,12 +104,12 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
             >
               {file.name}
             </h3>
-            <div className="flex items-center gap-2 text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
+              <span className="font-sans text-slate-600">{file.folderPath}/</span>
+              <span aria-hidden="true">·</span>
               <span>{file.extension.toUpperCase()}</span>
               <span aria-hidden="true">·</span>
               <span>{formatBytes(file.size)}</span>
-              <span aria-hidden="true">·</span>
-              <span>Сектор {file.sector} (0x{file.offset.toString(16).toUpperCase()})</span>
               <span aria-hidden="true">·</span>
               <span
                 className={`inline-flex items-center gap-1 font-sans font-medium ${
@@ -197,6 +198,14 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
                 alt={file.name}
                 referrerPolicy="no-referrer"
                 className="max-w-full max-h-[420px] object-contain rounded"
+              />
+            </div>
+          ) : isVideo && blobUrl ? (
+            <div className="flex flex-col items-center justify-center bg-slate-950 border border-slate-200 rounded-lg p-4 min-h-[260px]">
+              <video
+                src={blobUrl}
+                controls
+                className="max-w-full max-h-[400px] rounded"
               />
             </div>
           ) : isText ? (

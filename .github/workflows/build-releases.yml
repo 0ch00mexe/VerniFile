@@ -1,4 +1,4 @@
-name: Build Offline Desktop Releases
+name: Build Offline Desktop Releases (v2 + v1)
 
 on:
   push:
@@ -19,12 +19,12 @@ jobs:
           python-version: '3.12'
       - name: Install PyInstaller
         run: python -m pip install --upgrade pip pyinstaller
-      - name: Build Windows Executable
-        run: pyinstaller --noconfirm --onefile --windowed --name "VerniFile_Windows" desktop/vernifile_desktop.py
+      - name: Build VerniFile v2 Windows Executable
+        run: pyinstaller --noconfirm --onefile --windowed --name "VerniFile_v2_Windows" desktop/vernifile_v2.py
       - uses: actions/upload-artifact@v4
         with:
-          name: VerniFile_Windows
-          path: dist/VerniFile_Windows.exe
+          name: VerniFile_v2_Windows
+          path: dist/VerniFile_v2_Windows.exe
 
   build-macos:
     runs-on: macos-latest
@@ -35,14 +35,14 @@ jobs:
           python-version: '3.12'
       - name: Install PyInstaller
         run: python3 -m pip install --upgrade pip pyinstaller
-      - name: Build macOS App
+      - name: Build VerniFile v2 macOS App
         run: |
-          pyinstaller --noconfirm --onefile --windowed --name "VerniFile_macOS" desktop/vernifile_desktop.py
-          cd dist && zip -r VerniFile_macOS.zip VerniFile_macOS.app
+          pyinstaller --noconfirm --onefile --windowed --name "VerniFile_v2_macOS" desktop/vernifile_v2.py
+          cd dist && zip -r VerniFile_v2_macOS.zip VerniFile_v2_macOS.app
       - uses: actions/upload-artifact@v4
         with:
-          name: VerniFile_macOS
-          path: dist/VerniFile_macOS.zip
+          name: VerniFile_v2_macOS
+          path: dist/VerniFile_v2_macOS.zip
 
   build-linux:
     runs-on: ubuntu-latest
@@ -56,12 +56,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y python3-tk
           python3 -m pip install --upgrade pip pyinstaller
-      - name: Build Linux Binary
-        run: pyinstaller --noconfirm --onefile --windowed --name "VerniFile_Linux" desktop/vernifile_desktop.py
+      - name: Build VerniFile v2 Linux Binary
+        run: pyinstaller --noconfirm --onefile --windowed --name "VerniFile_v2_Linux" desktop/vernifile_v2.py
       - uses: actions/upload-artifact@v4
         with:
-          name: VerniFile_Linux
-          path: dist/VerniFile_Linux
+          name: VerniFile_v2_Linux
+          path: dist/VerniFile_v2_Linux
 
   publish-release:
     needs: [build-windows, build-macos, build-linux]
@@ -75,6 +75,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            release-artifacts/VerniFile_Windows/VerniFile_Windows.exe
-            release-artifacts/VerniFile_macOS/VerniFile_macOS.zip
-            release-artifacts/VerniFile_Linux/VerniFile_Linux
+            release-artifacts/VerniFile_v2_Windows/VerniFile_v2_Windows.exe
+            release-artifacts/VerniFile_v2_macOS/VerniFile_v2_macOS.zip
+            release-artifacts/VerniFile_v2_Linux/VerniFile_v2_Linux

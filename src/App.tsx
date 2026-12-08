@@ -9,10 +9,13 @@ import {
   FileImage,
   FileText,
   Film,
+  Folder,
   FolderOpen,
   HardDrive,
+  Music,
   RotateCw,
   Search,
+  Smartphone,
   Square,
   Usb,
 } from 'lucide-react';
@@ -55,11 +58,12 @@ interface DirectoryHandleLike {
 
 const CATEGORY_LABELS: { id: 'all' | FileCategory; label: string }[] = [
   { id: 'all', label: 'Все файлы' },
-  { id: 'images', label: 'Изображения' },
+  { id: 'images', label: 'Фотографии' },
+  { id: 'videos', label: 'Видео' },
   { id: 'documents', label: 'Документы' },
   { id: 'archives', label: 'Архивы' },
-  { id: 'text', label: 'Текст и код' },
-  { id: 'media', label: 'Мультимедиа' },
+  { id: 'audio', label: 'Аудио' },
+  { id: 'text', label: 'Текст' },
 ];
 
 function detectFsHint(buf: Uint8Array): string {
@@ -78,12 +82,14 @@ function getCategoryIcon(category: FileCategory) {
   switch (category) {
     case 'images':
       return FileImage;
+    case 'videos':
+      return Film;
     case 'documents':
       return FileText;
     case 'archives':
       return FileArchive;
-    case 'media':
-      return Film;
+    case 'audio':
+      return Music;
     case 'text':
     default:
       return FileCode2;
@@ -97,7 +103,7 @@ function getMethodLabel(method: RecoveredFile['sourceMethod']): string {
     case 'trash_dir':
       return 'Найден в корзине';
     case 'mounted_file':
-      return 'Файл на флешке';
+      return 'Файл на носителе';
     case 'signature':
     default:
       return 'Найден в памяти';
@@ -154,7 +160,7 @@ export default function App() {
   const [scanError, setScanError] = useState<string | null>(null);
 
   const [categoryFilter, setCategoryFilter] = useState<'all' | FileCategory>('all');
-  const [integrityFilter, setIntegrityFilter] = useState<'all' | 'intact'>('all');
+  const [folderFilter, setFolderFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [previewFile, setPreviewFile] = useState<RecoveredFile | null>(null);
@@ -163,6 +169,7 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dirInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const pendingFolderPrefixRef = useRef<string>('USB / Том');
 
   const activeSource = useMemo(
     () => sources.find((s) => s.id === selectedSourceId) ?? null,
@@ -192,6 +199,7 @@ export default function App() {
     const effectiveMode = modeOverride ?? scanMode;
     setActiveTab('recovery');
     setScanError(null);
+    setFolderFilter('all');
     setIsScanning(true);
     setResults([]);
     setSummary(null);
@@ -201,6 +209,7 @@ export default function App() {
       totalBytes: source.size || 1,
       percent: 0,
       foundCount: 0,
+      skippedBroken: 0,
       currentSector: 0,
     });
 
@@ -239,7 +248,7 @@ export default function App() {
   const handleLoadUserFile = async (file: File) => {
     if (file.size > 256 * 1024 * 1024) {
       setScanError(
-        'Файл больше 256 МБ. Для больших дисков и образов используйте оффлайн-программу для Windows, macOS или Linux.'
+        'Файл больше 256 МБ. Для дисков и образов на сотни гигабайт скачайте оффлайн-версию ВерниФайл v2 для Windows, macOS или Linux.'
       );
       setActiveTab('recovery');
       return;
@@ -258,8 +267,9 @@ export default function App() {
     await upsertAndScanSource(source);
   };
 
-  const handleConnectUsbDrive = async () => {
+  const handleConnectFolderSource = async (prefixLabel: string) => {
     setScanError(null);
+    pendingFolderPrefixRef.current = prefixLabel;
     const picker = (
       window as unknown as {
         showDirectoryPicker?: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<DirectoryHandleLike>;
@@ -274,7 +284,7 @@ export default function App() {
         const source: LoadedDiskSource = {
           id: `usb-${dirHandle.name}-${entries.length}`,
           kind: 'usb_folder',
-          name: `USB / Том: ${dirHandle.name}`,
+          name: `${prefixLabel}: ${dirHandle.name}`,
           size: totalSize,
           fsHint: `${entries.length} объектов`,
           entries,
@@ -282,11 +292,9 @@ export default function App() {
         await upsertAndScanSource(source);
         return;
       } catch (err) {
-        const name = (err as Error).name;
-        if (name === 'AbortError') {
+        if ((err as Error).name === 'AbortError') {
           return;
         }
-        // If blocked inside iframe (SecurityError), fall back to webkitdirectory input
       }
     }
 
@@ -298,7 +306,7 @@ export default function App() {
     if (!fileList || fileList.length === 0) return;
 
     const entries: MountedDriveFileEntry[] = [];
-    let rootLabel = 'Подключённая флешка';
+    let rootLabel = 'Подключённый носитель';
     for (let i = 0; i < fileList.length; i++) {
       const f = fileList[i];
       const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
@@ -317,7 +325,7 @@ export default function App() {
     const source: LoadedDiskSource = {
       id: `usb-${rootLabel}-${entries.length}`,
       kind: 'usb_folder',
-      name: `USB / Том: ${rootLabel}`,
+      name: `${pendingFolderPrefixRef.current}: ${rootLabel}`,
       size: totalSize,
       fsHint: `${entries.length} объектов`,
       entries,
@@ -359,10 +367,11 @@ export default function App() {
     const counts: Record<'all' | FileCategory, number> = {
       all: results.length,
       images: 0,
+      videos: 0,
       documents: 0,
       archives: 0,
+      audio: 0,
       text: 0,
-      media: 0,
     };
     for (const f of results) {
       counts[f.category]++;
@@ -370,21 +379,30 @@ export default function App() {
     return counts;
   }, [results]);
 
+  const availableFolders = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const f of results) {
+      map.set(f.folderPath, (map.get(f.folderPath) ?? 0) + 1);
+    }
+    return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [results]);
+
   const filteredFiles = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return results.filter((f) => {
       if (categoryFilter !== 'all' && f.category !== categoryFilter) return false;
-      if (integrityFilter === 'intact' && f.integrity !== 'intact') return false;
+      if (folderFilter !== 'all' && f.folderPath !== folderFilter) return false;
       if (
         q &&
         !f.name.toLowerCase().includes(q) &&
-        !f.extension.toLowerCase().includes(q)
+        !f.extension.toLowerCase().includes(q) &&
+        !f.folderPath.toLowerCase().includes(q)
       ) {
         return false;
       }
       return true;
     });
-  }, [results, categoryFilter, integrityFilter, searchQuery]);
+  }, [results, categoryFilter, folderFilter, searchQuery]);
 
   const allVisibleSelected =
     filteredFiles.length > 0 &&
@@ -421,13 +439,14 @@ export default function App() {
       handleDownloadSingle(chosen[0]);
       return;
     }
+    // Pack into neat sorted folders inside the ZIP archive
     const zipBlob = buildZipBlob(
       chosen.map((f) => ({
-        name: f.name,
+        name: `${f.folderPath}/${f.name}`,
         data: f.data,
       }))
     );
-    triggerBlobDownload(zipBlob, 'recovered_files.zip');
+    triggerBlobDownload(zipBlob, 'VerniFile_v2_Recovered.zip');
   };
 
   const handleDrop = (e: React.DragEvent) => {
@@ -441,7 +460,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
-      {/* Hidden image & USB folder pickers */}
+      {/* Hidden image & folder pickers */}
       <input
         ref={fileInputRef}
         type="file"
@@ -465,7 +484,6 @@ export default function App() {
       {/* Top Bar: strict 3-zone contract */}
       <header className="bg-white border-b border-slate-200">
         <div className="max-w-[1440px] mx-auto px-6 h-16 flex items-center justify-between gap-8">
-          {/* Zone 1: Single-line brand wordmark */}
           <a
             href="#top"
             onClick={(e) => {
@@ -477,7 +495,6 @@ export default function App() {
             ВерниФайл
           </a>
 
-          {/* Zone 2: Clean single-line nav links */}
           <nav
             className="hidden md:flex items-center gap-7 text-sm font-medium"
             aria-label="Основная навигация"
@@ -502,7 +519,7 @@ export default function App() {
                   : 'border-transparent text-slate-600 hover:text-slate-900'
               }`}
             >
-              Оффлайн-версии для ПК
+              Оффлайн-версии v2 / v1
             </button>
             <button
               type="button"
@@ -517,11 +534,10 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Zone 3: Single primary action */}
           <div className="shrink-0">
             <button
               type="button"
-              onClick={() => void handleConnectUsbDrive()}
+              onClick={() => void handleConnectFolderSource('USB / Флешка')}
               className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600"
             >
               Подключить флешку
@@ -547,7 +563,7 @@ export default function App() {
               activeTab === 'desktop' ? 'text-blue-600 font-semibold' : 'text-slate-600'
             }`}
           >
-            Оффлайн-версии для ПК
+            Оффлайн-версии v2 / v1
           </button>
           <button
             type="button"
@@ -577,10 +593,9 @@ export default function App() {
               {/* Source Menu Panel */}
               <div>
                 <h2 className="text-xs font-semibold text-slate-500 mb-3">
-                  1. Выбор флешки или диска
+                  1. Выбор флешки, диска или телефона
                 </h2>
 
-                {/* Drive Dropdown Menu */}
                 <label htmlFor="drive-select" className="sr-only">
                   Выберите подключённую флешку или образ
                 </label>
@@ -654,11 +669,20 @@ export default function App() {
                   <button
                     type="button"
                     disabled={isScanning}
-                    onClick={() => void handleConnectUsbDrive()}
+                    onClick={() => void handleConnectFolderSource('USB / Флешка')}
                     className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
                   >
                     <Usb className="w-3.5 h-3.5" />
-                    Выбрать подключённую флешку...
+                    Выбрать подключённую флешку
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isScanning}
+                    onClick={() => void handleConnectFolderSource('Телефон')}
+                    className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    <Smartphone className="w-3.5 h-3.5" />
+                    Восстановить с телефона
                   </button>
                   <button
                     type="button"
@@ -675,7 +699,7 @@ export default function App() {
                     onClick={() => void handleRunSampleDisk()}
                     className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200/70 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
                   >
-                    Тестовая флешка (1.5 МБ)
+                    Тестовая флешка (фото + видео)
                   </button>
                 </div>
               </div>
@@ -713,8 +737,8 @@ export default function App() {
                 </div>
                 <p className="text-xs text-slate-500 mt-2 leading-relaxed">
                   {scanMode === 'quick'
-                    ? 'Проверяет корзину и список недавно удалённых файлов.'
-                    : 'Ищет файлы по всей памяти, даже после очистки или форматирования.'}
+                    ? 'Проверяет корзину, фото, видео и удалённые записи, отсеивая битые фрагменты.'
+                    : 'Полный побайтовый поиск с проверкой структуры каждого файла.'}
                 </p>
               </div>
 
@@ -730,7 +754,10 @@ export default function App() {
                       <button
                         key={cat.id}
                         type="button"
-                        onClick={() => setCategoryFilter(cat.id)}
+                        onClick={() => {
+                          setCategoryFilter(cat.id);
+                          setFolderFilter('all');
+                        }}
                         className={`w-full flex items-center justify-between px-3 py-2 text-xs rounded-lg transition-colors ${
                           active
                             ? 'bg-blue-50 text-blue-700 font-semibold'
@@ -747,17 +774,17 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Offline Native Redirect Note */}
+              {/* Desktop v2 Link */}
               <div className="pt-5 border-t border-slate-200">
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  Для прямого чтения секторов флешек без ограничений браузера используйте автономную программу для вашей ОС:
+                  Для дисков на 1 ТБ, автопродолжения при обрыве провода и резервных копий iPhone скачайте Версию 2.0 для ПК:
                 </p>
                 <button
                   type="button"
                   onClick={() => setActiveTab('desktop')}
                   className="mt-2 text-xs font-semibold text-blue-600 hover:text-blue-700 transition-colors"
                 >
-                  Скачать оффлайн для Windows, macOS, Linux →
+                  Скачать ВерниФайл v2 (Windows / macOS / Linux) →
                 </button>
               </div>
             </aside>
@@ -790,7 +817,7 @@ export default function App() {
                       </h2>
                       <p className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
                         {formatBytes(scanProgress.scannedBytes)} из{' '}
-                        {formatBytes(scanProgress.totalBytes)} · Найдено: {scanProgress.foundCount}
+                        {formatBytes(scanProgress.totalBytes)} · Целых: {scanProgress.foundCount} · Отсеяно битых: {scanProgress.skippedBroken}
                       </p>
                     </div>
 
@@ -841,26 +868,26 @@ export default function App() {
                   </div>
 
                   <h1 className="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight text-balance max-w-xl mx-auto">
-                    Простое восстановление удалённых файлов
+                    Простое восстановление фото, видео и файлов
                   </h1>
                   <p className="text-sm sm:text-base text-slate-600 mt-3 max-w-xl mx-auto leading-relaxed">
-                    Работает полностью без интернета. Подключите флешку и выберите её в меню, перетащите файл образа диска или проверьте работу на встроенной тестовой флешке.
+                    Работает полностью оффлайн. Находит целые фотографии, видео, документы и архивы, отсеивает битые фрагменты и автоматически раскладывает всё по папкам.
                   </p>
 
                   <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
                     <button
                       type="button"
-                      onClick={() => void handleConnectUsbDrive()}
+                      onClick={() => void handleConnectFolderSource('USB / Флешка')}
                       className="px-6 py-3 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600"
                     >
                       Выбрать подключённую флешку
                     </button>
                     <button
                       type="button"
-                      onClick={() => fileInputRef.current?.click()}
+                      onClick={() => void handleConnectFolderSource('Телефон')}
                       className="px-5 py-3 text-sm font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
                     >
-                      Открыть образ диска
+                      Восстановить с телефона
                     </button>
                     <button
                       type="button"
@@ -874,15 +901,15 @@ export default function App() {
                   <div className="mt-8 pt-6 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-3 gap-4 text-left max-w-2xl mx-auto">
                     <div>
                       <div className="text-xs font-semibold text-slate-900">1. Выберите носитель</div>
-                      <div className="text-xs text-slate-500 mt-1">Подключённую флешку или сохранённый образ диска.</div>
+                      <div className="text-xs text-slate-500 mt-1">Флешку, карту памяти, телефон или образ диска.</div>
                     </div>
                     <div>
-                      <div className="text-xs font-semibold text-slate-900">2. Подождите поиск</div>
-                      <div className="text-xs text-slate-500 mt-1">Утилита проверит память локально без отправки в сеть.</div>
+                      <div className="text-xs font-semibold text-slate-900">2. Отсев битых файлов</div>
+                      <div className="text-xs text-slate-500 mt-1">Проверяется структура каждого фото и видео.</div>
                     </div>
                     <div>
-                      <div className="text-xs font-semibold text-slate-900">3. Сохраните файлы</div>
-                      <div className="text-xs text-slate-500 mt-1">Скачайте нужные фото и документы на другой диск.</div>
+                      <div className="text-xs font-semibold text-slate-900">3. Всё по папкам</div>
+                      <div className="text-xs text-slate-500 mt-1">Архив сразу разложен по папкам Фото, Видео и датам.</div>
                     </div>
                   </div>
                 </div>
@@ -891,14 +918,37 @@ export default function App() {
               {/* Results State */}
               {!isScanning && summary && (
                 <>
+                  {/* Explicit Green Completion Banner with Checkmark */}
+                  {summary.completedCleanly && (
+                    <div className="bg-green-50 border border-green-300 rounded-xl px-5 py-4 flex flex-wrap items-center justify-between gap-4">
+                      <div className="flex items-center gap-3">
+                        <div className="w-8 h-8 rounded-full bg-green-600 text-white flex items-center justify-center shrink-0">
+                          <CheckCircle2 className="w-5 h-5" />
+                        </div>
+                        <div>
+                          <div className="text-sm font-bold text-green-900">
+                            Восстановление полностью завершено
+                          </div>
+                          <div className="text-xs text-green-800 mt-0.5">
+                            Найдено целых файлов: {summary.intactCount} · Разложено по папкам: {availableFolders.length} · Отсеяно битых фрагментов: {summary.skippedBroken}
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={selectedIds.size === 0}
+                        onClick={handleDownloadSelected}
+                        className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-green-700 hover:bg-green-800 disabled:bg-slate-300 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Скачать по папкам ({selectedIds.size})
+                      </button>
+                    </div>
+                  )}
+
                   {/* 4-Column Summary Strip */}
                   <div className="bg-white border border-slate-200 rounded-xl grid grid-cols-2 md:grid-cols-4 divide-y md:divide-y-0 md:divide-x divide-slate-200">
-                    <div className="p-5">
-                      <div className="text-xs text-slate-500">Найдено файлов</div>
-                      <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
-                        {summary.totalFound}
-                      </div>
-                    </div>
                     <div className="p-5">
                       <div className="text-xs text-slate-500">Целых файлов</div>
                       <div className="text-2xl font-bold font-mono tabular-nums text-green-700 mt-1">
@@ -906,9 +956,15 @@ export default function App() {
                       </div>
                     </div>
                     <div className="p-5">
-                      <div className="text-xs text-slate-500">Частичных</div>
-                      <div className="text-2xl font-bold font-mono tabular-nums text-amber-700 mt-1">
-                        {summary.partialCount}
+                      <div className="text-xs text-slate-500">Отсеяно битых</div>
+                      <div className="text-2xl font-bold font-mono tabular-nums text-slate-700 mt-1">
+                        {summary.skippedBroken}
+                      </div>
+                    </div>
+                    <div className="p-5">
+                      <div className="text-xs text-slate-500">Папок создано</div>
+                      <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
+                        {availableFolders.length}
                       </div>
                     </div>
                     <div className="p-5">
@@ -921,45 +977,56 @@ export default function App() {
                     </div>
                   </div>
 
+                  {/* Sorted Folders Strip */}
+                  {availableFolders.length > 0 && (
+                    <div className="bg-white border border-slate-200 rounded-xl p-4">
+                      <div className="text-xs font-semibold text-slate-500 mb-2.5">
+                        Сортировка по папкам
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setFolderFilter('all')}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
+                            folderFilter === 'all'
+                              ? 'bg-blue-600 text-white'
+                              : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                          }`}
+                        >
+                          Все папки ({results.length})
+                        </button>
+                        {availableFolders.map(([folder, count]) => (
+                          <button
+                            key={folder}
+                            type="button"
+                            onClick={() => setFolderFilter(folder)}
+                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
+                              folderFilter === folder
+                                ? 'bg-blue-600 text-white'
+                                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                            }`}
+                          >
+                            <Folder className="w-3.5 h-3.5 opacity-80" />
+                            <span>{folder}</span>
+                            <span className="font-mono opacity-80">({count})</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {/* Table & Toolbar Container */}
                   <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
                     <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex flex-wrap items-center gap-3 flex-1 min-w-[220px]">
-                        <div className="relative flex-1 max-w-xs">
-                          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          <input
-                            type="text"
-                            value={searchQuery}
-                            onChange={(e) => setSearchQuery(e.target.value)}
-                            placeholder="Поиск по имени или формату..."
-                            className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 focus:bg-white transition-colors"
-                          />
-                        </div>
-
-                        <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
-                          <button
-                            type="button"
-                            onClick={() => setIntegrityFilter('all')}
-                            className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                              integrityFilter === 'all'
-                                ? 'bg-white text-slate-900 shadow-xs'
-                                : 'text-slate-600 hover:text-slate-900'
-                            }`}
-                          >
-                            Все
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setIntegrityFilter('intact')}
-                            className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                              integrityFilter === 'intact'
-                                ? 'bg-white text-slate-900 shadow-xs'
-                                : 'text-slate-600 hover:text-slate-900'
-                            }`}
-                          >
-                            Только целые
-                          </button>
-                        </div>
+                      <div className="relative flex-1 min-w-[220px] max-w-sm">
+                        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={searchQuery}
+                          onChange={(e) => setSearchQuery(e.target.value)}
+                          placeholder="Поиск по имени, формату или папке..."
+                          className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 focus:bg-white transition-colors"
+                        />
                       </div>
 
                       <button
@@ -969,7 +1036,7 @@ export default function App() {
                         className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:text-slate-500 rounded-lg transition-colors whitespace-nowrap shrink-0"
                       >
                         <Download className="w-3.5 h-3.5" />
-                        Восстановить выбранные ({selectedIds.size})
+                        Восстановить выбранные по папкам ({selectedIds.size})
                       </button>
                     </div>
 
@@ -982,7 +1049,7 @@ export default function App() {
                           type="button"
                           onClick={() => {
                             setCategoryFilter('all');
-                            setIntegrityFilter('all');
+                            setFolderFilter('all');
                             setSearchQuery('');
                           }}
                           className="mt-3 px-4 py-2 text-xs font-semibold text-blue-600 hover:text-blue-700"
@@ -1005,6 +1072,7 @@ export default function App() {
                                 />
                               </th>
                               <th className="py-2.5 px-3">Имя файла</th>
+                              <th className="py-2.5 px-3">Папка</th>
                               <th className="py-2.5 px-3">Состояние</th>
                               <th className="py-2.5 px-3 text-right">Размер</th>
                               <th className="py-2.5 pl-3 pr-4 text-right">Действия</th>
@@ -1034,28 +1102,23 @@ export default function App() {
                                     <div className="flex items-center gap-2.5 min-w-0">
                                       <Icon className="w-4 h-4 text-slate-400 shrink-0" />
                                       <div className="min-w-0">
-                                        <div className="font-medium text-slate-900 truncate max-w-[280px]">
+                                        <div className="font-medium text-slate-900 truncate max-w-[260px]">
                                           {file.name}
                                         </div>
-                                        <div className="text-xs text-slate-500 truncate max-w-[340px]">
+                                        <div className="text-xs text-slate-500 truncate max-w-[300px]">
                                           {file.extension.toUpperCase()} · {getMethodLabel(file.sourceMethod)}
-                                          {file.relativePath ? ` · ${file.relativePath}` : ''}
                                         </div>
                                       </div>
                                     </div>
                                   </td>
+                                  <td className="px-3 py-2 text-xs text-slate-600 whitespace-nowrap font-mono">
+                                    {file.folderPath}/
+                                  </td>
                                   <td className="px-3 py-2 whitespace-nowrap">
-                                    {file.integrity === 'intact' ? (
-                                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-green-700">
-                                        <CheckCircle2 className="w-3.5 h-3.5" />
-                                        Целый
-                                      </span>
-                                    ) : (
-                                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700">
-                                        <AlertTriangle className="w-3.5 h-3.5" />
-                                        Частичный
-                                      </span>
-                                    )}
+                                    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-green-700">
+                                      <CheckCircle2 className="w-3.5 h-3.5" />
+                                      Целый
+                                    </span>
                                   </td>
                                   <td className="px-3 py-2 text-right font-mono text-xs text-slate-700 tabular-nums whitespace-nowrap">
                                     {formatBytes(file.size)}
@@ -1100,7 +1163,7 @@ export default function App() {
       {/* Quiet Footer */}
       <footer className="border-t border-slate-200 bg-white mt-10">
         <div className="max-w-[1440px] mx-auto px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500">
-          <span>ВерниФайл · Полностью оффлайн · Внешние сетевые запросы заблокированы</span>
+          <span>ВерниФайл v2.0 · Полностью оффлайн · Внешние сетевые запросы заблокированы</span>
           <div className="flex items-center gap-4">
             <button
               type="button"

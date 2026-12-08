@@ -1,4 +1,6 @@
-export type FileCategory = 'images' | 'documents' | 'archives' | 'text' | 'media';
+import { crc32 } from './zipBuilder';
+
+export type FileCategory = 'images' | 'videos' | 'documents' | 'archives' | 'text' | 'audio';
 export type IntegrityStatus = 'intact' | 'partial';
 export type ScanMode = 'quick' | 'deep';
 
@@ -7,6 +9,8 @@ export interface RecoveredFile {
   name: string;
   extension: string;
   category: FileCategory;
+  folderPath: string;
+  dateFolder: string;
   mimeType: string;
   size: number;
   offset: number;
@@ -22,6 +26,7 @@ export interface ScanProgress {
   totalBytes: number;
   percent: number;
   foundCount: number;
+  skippedBroken: number;
   currentSector: number;
 }
 
@@ -29,13 +34,37 @@ export interface ScanSummary {
   totalFound: number;
   intactCount: number;
   partialCount: number;
+  skippedBroken: number;
   totalRecoverableBytes: number;
   durationMs: number;
   scannedBytes: number;
+  completedCleanly: boolean;
 }
 
 const SECTOR_SIZE = 512;
-const MAX_CARVE_SIZE = 24 * 1024 * 1024; // 24 MB cap per carved file in browser memory
+const MAX_CARVE_SIZE = 64 * 1024 * 1024; // 64 MB cap per file in browser memory
+
+const VALID_ISOBMFF_BOXES = new Set([
+  'ftyp', 'moov', 'mdat', 'free', 'skip', 'wide', 'meta',
+  'uuid', 'pdin', 'styp', 'sidx', 'moof', 'mfra', 'udta',
+  'pnot', 'pict', 'meco', 'ssix', 'prft',
+]);
+
+const VIDEO_BRANDS = new Set([
+  'isom', 'iso2', 'iso4', 'iso5', 'iso6', 'mp41', 'mp42',
+  'M4V ', 'M4A ', 'qt  ', '3gp4', '3gp5', '3gp6', '3g2a',
+  'avc1', 'MSNV', 'f4v ', 'mmp4', 'XAVC',
+]);
+
+const HEIC_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1', 'avif']);
+
+function readAscii(buf: Uint8Array, pos: number, len: number): string {
+  let out = '';
+  for (let i = 0; i < len && pos + i < buf.length; i++) {
+    out += String.fromCharCode(buf[pos + i]);
+  }
+  return out;
+}
 
 function matchBytes(buf: Uint8Array, pos: number, sig: number[]): boolean {
   if (pos + sig.length > buf.length) return false;
@@ -65,9 +94,260 @@ function findSequence(
   return -1;
 }
 
+function extractExifYearMonth(buf: Uint8Array): string {
+  const limit = Math.min(buf.length, 65536);
+  const str = new TextDecoder('ascii', { fatal: false }).decode(buf.subarray(0, limit));
+  const match = str.match(/(20\d{2}|19\d{2}):(0[1-9]|1[0-2]):(0[1-9]|[12]\d|3[01])/);
+  if (match) return `${match[1]}-${match[2]}`;
+  return 'Без_даты';
+}
+
+function extractMp4YearMonth(buf: Uint8Array): string {
+  const mvhdIdx = findSequence(buf, 0, Math.min(buf.length, 512 * 1024), [0x6d, 0x76, 0x68, 0x64]);
+  if (mvhdIdx === -1 || mvhdIdx + 20 > buf.length) return 'Без_даты';
+  const version = buf[mvhdIdx + 4];
+  const view = new DataView(buf.buffer, buf.byteOffset + mvhdIdx, 24);
+  let ctime = 0;
+  if (version === 0) {
+    ctime = view.getUint32(8, false);
+  } else if (version === 1) {
+    // High 32 + low 32
+    ctime = view.getUint32(8, false) * 4294967296 + view.getUint32(12, false);
+  } else {
+    return 'Без_даты';
+  }
+  const unixTs = ctime - 2082844800; // Mac epoch (1904) -> Unix (1970)
+  if (unixTs >= 946684800 && unixTs <= 2208988800) {
+    const dt = new Date(unixTs * 1000);
+    const y = dt.getUTCFullYear();
+    const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+    return `${y}-${m}`;
+  }
+  return 'Без_даты';
+}
+
+function buildFolderPath(category: FileCategory, ext: string, dateFolder: string): string {
+  switch (category) {
+    case 'images':
+      return `Фото/${dateFolder || 'Без_даты'}`;
+    case 'videos':
+      return `Видео/${dateFolder || 'Без_даты'}`;
+    case 'documents':
+      return ext === 'pdf' ? 'Документы/PDF' : 'Документы/Office';
+    case 'archives':
+      return 'Архивы';
+    case 'audio':
+      return 'Аудио';
+    case 'text':
+    default:
+      return 'Текст';
+  }
+}
+
+/**
+ * Strict JPEG segment parser (SOI -> segments -> SOF -> SOS -> entropy scan -> EOI).
+ * Never stops early at EXIF thumbnails and rejects corrupted binary noise.
+ */
+function parseStrictJpeg(buf: Uint8Array, start: number): { end: number; dateFolder: string } | null {
+  const maxEnd = Math.min(buf.length, start + MAX_CARVE_SIZE);
+  if (start + 64 > maxEnd) return null;
+  if (buf[start] !== 0xff || buf[start + 1] !== 0xd8 || buf[start + 2] !== 0xff) return null;
+  const m0 = buf[start + 3];
+  if (![0xe0, 0xe1, 0xe2, 0xdb, 0xfe, 0xc0, 0xc2].includes(m0)) return null;
+
+  let pos = start + 2;
+  let hasSof = false;
+  let hasSos = false;
+
+  while (pos + 4 <= maxEnd) {
+    if (buf[pos] !== 0xff) return null;
+    while (pos < maxEnd && buf[pos] === 0xff) pos++;
+    if (pos >= maxEnd) return null;
+    const marker = buf[pos++];
+    if (marker === 0xd9) return null; // Premature EOI
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+
+    if (pos + 2 > maxEnd) return null;
+    const segLen = (buf[pos] << 8) | buf[pos + 1];
+    if (segLen < 2 || pos + segLen > maxEnd) return null;
+
+    if ((marker === 0xc0 || marker === 0xc1 || marker === 0xc2) && segLen >= 7) {
+      const h = (buf[pos + 3] << 8) | buf[pos + 4];
+      const w = (buf[pos + 5] << 8) | buf[pos + 6];
+      if (w < 32 || h < 32 || w > 30000 || h > 30000) return null;
+      hasSof = true;
+    }
+
+    if (marker === 0xda) {
+      hasSos = true;
+      pos += segLen;
+      break;
+    }
+    pos += segLen;
+  }
+
+  if (!hasSof || !hasSos) return null;
+
+  // Walk entropy-coded scan until real EOI (\xff\xd9)
+  while (pos + 1 < maxEnd) {
+    if (buf[pos] === 0xff) {
+      const nxt = buf[pos + 1];
+      if (nxt === 0x00 || (nxt >= 0xd0 && nxt <= 0xd7) || nxt === 0xff) {
+        pos += 2;
+        continue;
+      }
+      if (nxt === 0xd9) {
+        const end = pos + 2;
+        if (end - start < 512) return null;
+        return {
+          end,
+          dateFolder: extractExifYearMonth(buf.subarray(start, end)),
+        };
+      }
+      if ([0xc4, 0xdb, 0xdd, 0xda, 0xe0, 0xe1, 0xfe].includes(nxt)) {
+        if (pos + 4 > maxEnd) return null;
+        const segLen = (buf[pos + 2] << 8) | buf[pos + 3];
+        if (segLen < 2 || pos + 2 + segLen > maxEnd) return null;
+        pos += 2 + segLen;
+        continue;
+      }
+      return null;
+    }
+    pos++;
+  }
+  return null;
+}
+
+/**
+ * Strict PNG chunk walker with IHDR dimension check & CRC32 verification.
+ */
+function parseStrictPng(buf: Uint8Array, start: number): { end: number } | null {
+  const maxEnd = Math.min(buf.length, start + MAX_CARVE_SIZE);
+  if (start + 33 > maxEnd) return null;
+  let pos = start + 8;
+  let seenIhdr = false;
+
+  while (pos + 12 <= maxEnd) {
+    const view = new DataView(buf.buffer, buf.byteOffset + pos, 8);
+    const length = view.getUint32(0, false);
+    const ctype = readAscii(buf, pos + 4, 4);
+    if (length > 32 * 1024 * 1024 || pos + 12 + length > maxEnd) return null;
+    if (!/^[A-Za-z]{4}$/.test(ctype)) return null;
+
+    const crcActual = crc32(buf.subarray(pos + 4, pos + 8 + length));
+    const crcView = new DataView(buf.buffer, buf.byteOffset + pos + 8 + length, 4);
+    const crcExpected = crcView.getUint32(0, false);
+    if (crcActual !== crcExpected) return null;
+
+    if (!seenIhdr) {
+      if (ctype !== 'IHDR' || length !== 13) return null;
+      const iv = new DataView(buf.buffer, buf.byteOffset + pos + 8, 8);
+      const w = iv.getUint32(0, false);
+      const h = iv.getUint32(4, false);
+      if (w < 16 || h < 16 || w > 30000 || h > 30000) return null;
+      seenIhdr = true;
+    }
+
+    pos += 12 + length;
+    if (ctype === 'IEND') {
+      return { end: pos };
+    }
+  }
+  return null;
+}
+
+/**
+ * Real ISOBMFF box walker for MP4 / MOV / M4V / 3GP / HEIC.
+ */
+function parseIsoBmff(
+  buf: Uint8Array,
+  start: number
+): { end: number; ext: string; category: FileCategory; mime: string; dateFolder: string } | null {
+  if (start + 24 > buf.length) return null;
+  if (readAscii(buf, start + 4, 4) !== 'ftyp') return null;
+
+  const firstView = new DataView(buf.buffer, buf.byteOffset + start, 16);
+  const ftypSize = firstView.getUint32(0, false);
+  if (ftypSize < 16 || ftypSize > 256 || start + ftypSize > buf.length) return null;
+
+  const majorBrand = readAscii(buf, start + 8, 4);
+  let isHeic = HEIC_BRANDS.has(majorBrand);
+  let isVideo = VIDEO_BRANDS.has(majorBrand);
+
+  if (!isHeic && !isVideo) {
+    for (let o = 16; o + 4 <= ftypSize; o += 4) {
+      const b = readAscii(buf, start + o, 4);
+      if (HEIC_BRANDS.has(b)) {
+        isHeic = true;
+        break;
+      }
+      if (VIDEO_BRANDS.has(b)) {
+        isVideo = true;
+        break;
+      }
+    }
+  }
+  if (!isHeic && !isVideo) return null;
+
+  let cur = start;
+  const maxEnd = Math.min(buf.length, start + MAX_CARVE_SIZE);
+  const seenBoxes = new Set<string>();
+  let dateFolder = 'Без_даты';
+  let boxCount = 0;
+
+  while (cur + 8 <= maxEnd && boxCount < 128) {
+    const view = new DataView(buf.buffer, buf.byteOffset + cur, Math.min(16, maxEnd - cur));
+    const size32 = view.getUint32(0, false);
+    const btype = readAscii(buf, cur + 4, 4);
+    if (!VALID_ISOBMFF_BOXES.has(btype)) break;
+
+    let boxSize = size32;
+    if (size32 === 1) {
+      if (cur + 16 > maxEnd) break;
+      boxSize = view.getUint32(8, false) * 4294967296 + view.getUint32(12, false);
+    } else if (size32 === 0) {
+      break;
+    }
+
+    if (boxSize < 8 || cur + boxSize > maxEnd) break;
+    seenBoxes.add(btype);
+
+    if (btype === 'moov' && dateFolder === 'Без_даты') {
+      dateFolder = extractMp4YearMonth(buf.subarray(cur, cur + Math.min(boxSize, 512 * 1024)));
+    }
+
+    cur += boxSize;
+    boxCount++;
+  }
+
+  const totalSize = cur - start;
+  if (isHeic) {
+    if (!seenBoxes.has('meta') || totalSize < 512) return null;
+    return {
+      end: cur,
+      ext: 'heic',
+      category: 'images',
+      mime: 'image/heic',
+      dateFolder,
+    };
+  }
+
+  // Playable video requires mdat + (moov or moof)
+  if (!seenBoxes.has('mdat') || (!seenBoxes.has('moov') && !seenBoxes.has('moof'))) {
+    return null;
+  }
+
+  const isMov = majorBrand === 'qt  ';
+  return {
+    end: cur,
+    ext: isMov ? 'mov' : 'mp4',
+    category: 'videos',
+    mime: isMov ? 'video/quicktime' : 'video/mp4',
+    dateFolder,
+  };
+}
+
 function findFatDeletedHints(buf: Uint8Array): Map<number, string> {
-  // Scan potential FAT directory sectors for 0xE5 deleted short-name entries
-  // Returns map of cluster-ish/filename hints if readable ASCII
   const hints = new Map<number, string>();
   const scanLimit = Math.min(buf.length, 512 * 1024);
   for (let pos = 0; pos + 32 <= scanLimit; pos += 32) {
@@ -140,13 +420,11 @@ function classifyZipExtension(slice: Uint8Array): { ext: string; mime: string; c
 }
 
 function looksLikePrintableTextStart(buf: Uint8Array, pos: number): boolean {
-  // Check for UTF-8 JSON object, XML/SVG, or plain readable UTF-8 text block on sector boundary
   if (pos % SECTOR_SIZE !== 0) return false;
   const b0 = buf[pos];
   if (b0 !== 0x7b && b0 !== 0x3c && !(b0 >= 0x41 && b0 <= 0x5a) && !(b0 >= 0xd0 && b0 <= 0xd1)) {
     return false;
   }
-  // Verify next 48 bytes are valid text / whitespace (no control chars)
   const checkLen = Math.min(48, buf.length - pos);
   if (checkLen < 24) return false;
   let printable = 0;
@@ -179,6 +457,7 @@ export async function scanBufferForDeletedFiles(
 
   let pos = 0;
   let fileIndex = 1;
+  let skippedBroken = 0;
 
   const pushFile = (
     ext: string,
@@ -186,20 +465,24 @@ export async function scanBufferForDeletedFiles(
     mimeType: string,
     offset: number,
     endOffset: number,
-    integrity: IntegrityStatus
+    integrity: IntegrityStatus,
+    dateFolder = 'Без_даты'
   ) => {
     const data = buffer.slice(offset, endOffset);
     const size = data.length;
     const hintName = fatHints.get(size);
+    const prefix = category === 'videos' ? 'video' : category === 'images' ? 'photo' : 'file';
     const name = hintName
       ? hintName
-      : `recovered_${String(fileIndex).padStart(3, '0')}.${ext}`;
+      : `${prefix}_${String(fileIndex).padStart(3, '0')}.${ext}`;
     fileIndex++;
     files.push({
       id: `${offset}-${ext}-${fileIndex}`,
       name,
       extension: ext,
       category,
+      folderPath: buildFolderPath(category, ext, dateFolder),
+      dateFolder,
       mimeType,
       size,
       offset,
@@ -222,63 +505,93 @@ export async function scanBufferForDeletedFiles(
         totalBytes,
         percent: Math.min(99, Math.round((pos / totalBytes) * 100)),
         foundCount: files.length,
+        skippedBroken,
         currentSector: Math.floor(pos / SECTOR_SIZE),
       });
       await new Promise((r) => setTimeout(r, 0));
     }
 
-    // 1. PNG: 89 50 4E 47 0D 0A 1A 0A -> IEND AE 42 60 82
-    if (matchBytes(buffer, pos, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) {
-      const iendIdx = findSequence(
-        buffer,
-        pos + 8,
-        pos + MAX_CARVE_SIZE,
-        [0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]
-      );
-      if (iendIdx !== -1) {
-        const end = iendIdx + 8;
-        pushFile('png', 'images', 'image/png', pos, end, 'intact');
-        pos = mode === 'quick' ? Math.ceil(end / SECTOR_SIZE) * SECTOR_SIZE : end;
+    // 1. MP4 / MOV / 3GP / HEIC — parsed FIRST and jumped over so video frames are never carved as JPGs!
+    if (
+      pos + 12 <= totalBytes &&
+      buffer[pos + 4] === 0x66 &&
+      buffer[pos + 5] === 0x74 &&
+      buffer[pos + 6] === 0x79 &&
+      buffer[pos + 7] === 0x70
+    ) {
+      const parsed = parseIsoBmff(buffer, pos);
+      if (parsed) {
+        pushFile(
+          parsed.ext,
+          parsed.category,
+          parsed.mime,
+          pos,
+          parsed.end,
+          'intact',
+          parsed.dateFolder
+        );
+        pos = mode === 'quick' ? Math.ceil(parsed.end / SECTOR_SIZE) * SECTOR_SIZE : parsed.end;
         continue;
       } else {
-        const fallbackEnd = Math.min(totalBytes, pos + 256 * 1024);
-        pushFile('png', 'images', 'image/png', pos, fallbackEnd, 'partial');
-        pos += step;
-        continue;
+        skippedBroken++;
       }
     }
 
-    // 2. JPEG: FF D8 FF (E0 | E1 | DB | FE) -> FF D9
+    // 2. RIFF (AVI video / WAV audio)
+    if (pos + 12 <= totalBytes && matchBytes(buffer, pos, [0x52, 0x49, 0x46, 0x46])) {
+      const view = new DataView(buffer.buffer, buffer.byteOffset + pos, 12);
+      const chunkSize = view.getUint32(4, true);
+      const isWave = matchBytes(buffer, pos + 8, [0x57, 0x41, 0x56, 0x45]);
+      const isAvi = matchBytes(buffer, pos + 8, [0x41, 0x56, 0x49, 0x20]);
+      if ((isWave || isAvi) && chunkSize > 32 && chunkSize < MAX_CARVE_SIZE) {
+        const end = Math.min(totalBytes, pos + 8 + chunkSize);
+        if (pos + 8 + chunkSize <= totalBytes) {
+          pushFile(
+            isWave ? 'wav' : 'avi',
+            isWave ? 'audio' : 'videos',
+            isWave ? 'audio/wav' : 'video/x-msvideo',
+            pos,
+            end,
+            'intact'
+          );
+          pos = mode === 'quick' ? Math.ceil(end / SECTOR_SIZE) * SECTOR_SIZE : end;
+          continue;
+        } else {
+          skippedBroken++;
+        }
+      }
+    }
+
+    // 3. Strict PNG (with CRC32 chunk verification)
+    if (matchBytes(buffer, pos, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) {
+      const parsed = parseStrictPng(buffer, pos);
+      if (parsed) {
+        pushFile('png', 'images', 'image/png', pos, parsed.end, 'intact');
+        pos = mode === 'quick' ? Math.ceil(parsed.end / SECTOR_SIZE) * SECTOR_SIZE : parsed.end;
+        continue;
+      } else {
+        skippedBroken++;
+      }
+    }
+
+    // 4. Strict JPEG (real segment walker + EXIF date)
     if (
       pos + 4 <= totalBytes &&
       buffer[pos] === 0xff &&
       buffer[pos + 1] === 0xd8 &&
-      buffer[pos + 2] === 0xff &&
-      (buffer[pos + 3] === 0xe0 ||
-        buffer[pos + 3] === 0xe1 ||
-        buffer[pos + 3] === 0xdb ||
-        buffer[pos + 3] === 0xfe)
+      buffer[pos + 2] === 0xff
     ) {
-      const eoiIdx = findSequence(
-        buffer,
-        pos + 4,
-        pos + MAX_CARVE_SIZE,
-        [0xff, 0xd9]
-      );
-      if (eoiIdx !== -1 && eoiIdx - pos > 128) {
-        const end = eoiIdx + 2;
-        pushFile('jpg', 'images', 'image/jpeg', pos, end, 'intact');
-        pos = mode === 'quick' ? Math.ceil(end / SECTOR_SIZE) * SECTOR_SIZE : end;
+      const parsed = parseStrictJpeg(buffer, pos);
+      if (parsed) {
+        pushFile('jpg', 'images', 'image/jpeg', pos, parsed.end, 'intact', parsed.dateFolder);
+        pos = mode === 'quick' ? Math.ceil(parsed.end / SECTOR_SIZE) * SECTOR_SIZE : parsed.end;
         continue;
-      } else if (eoiIdx === -1) {
-        const fallbackEnd = Math.min(totalBytes, pos + 256 * 1024);
-        pushFile('jpg', 'images', 'image/jpeg', pos, fallbackEnd, 'partial');
-        pos += step;
-        continue;
+      } else {
+        skippedBroken++;
       }
     }
 
-    // 3. GIF: GIF89a or GIF87a -> 00 3B
+    // 5. GIF: GIF89a or GIF87a -> 00 3B
     if (
       matchBytes(buffer, pos, [0x47, 0x49, 0x46, 0x38, 0x39, 0x61]) ||
       matchBytes(buffer, pos, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61])
@@ -289,10 +602,12 @@ export async function scanBufferForDeletedFiles(
         pushFile('gif', 'images', 'image/gif', pos, end, 'intact');
         pos = mode === 'quick' ? Math.ceil(end / SECTOR_SIZE) * SECTOR_SIZE : end;
         continue;
+      } else {
+        skippedBroken++;
       }
     }
 
-    // 4. PDF: %PDF- -> %%EOF
+    // 6. Strict PDF: %PDF- -> %%EOF
     if (matchBytes(buffer, pos, [0x25, 0x50, 0x44, 0x46, 0x2d])) {
       const eofIdx = findSequence(
         buffer,
@@ -308,14 +623,11 @@ export async function scanBufferForDeletedFiles(
         pos = mode === 'quick' ? Math.ceil(end / SECTOR_SIZE) * SECTOR_SIZE : end;
         continue;
       } else {
-        const fallbackEnd = Math.min(totalBytes, pos + 512 * 1024);
-        pushFile('pdf', 'documents', 'application/pdf', pos, fallbackEnd, 'partial');
-        pos += step;
-        continue;
+        skippedBroken++;
       }
     }
 
-    // 5. ZIP / DOCX / XLSX: 50 4B 03 04 -> EOCD 50 4B 05 06
+    // 7. Strict ZIP / DOCX / XLSX: 50 4B 03 04 -> EOCD 50 4B 05 06
     if (matchBytes(buffer, pos, [0x50, 0x4b, 0x03, 0x04])) {
       const eocdIdx = findSequence(
         buffer,
@@ -331,55 +643,8 @@ export async function scanBufferForDeletedFiles(
         pushFile(info.ext, info.category, info.mime, pos, end, 'intact');
         pos = mode === 'quick' ? Math.ceil(end / SECTOR_SIZE) * SECTOR_SIZE : end;
         continue;
-      }
-    }
-
-    // 6. RIFF (WAV / AVI): "RIFF" + uint32 LE size + "WAVE"|"AVI "
-    if (pos + 12 <= totalBytes && matchBytes(buffer, pos, [0x52, 0x49, 0x46, 0x46])) {
-      const view = new DataView(buffer.buffer, buffer.byteOffset + pos, 12);
-      const chunkSize = view.getUint32(4, true);
-      const isWave = matchBytes(buffer, pos + 8, [0x57, 0x41, 0x56, 0x45]);
-      const isAvi = matchBytes(buffer, pos + 8, [0x41, 0x56, 0x49, 0x20]);
-      if ((isWave || isAvi) && chunkSize > 32 && chunkSize < MAX_CARVE_SIZE) {
-        const end = Math.min(totalBytes, pos + 8 + chunkSize);
-        const intact: IntegrityStatus = pos + 8 + chunkSize <= totalBytes ? 'intact' : 'partial';
-        pushFile(
-          isWave ? 'wav' : 'avi',
-          'media',
-          isWave ? 'audio/wav' : 'video/x-msvideo',
-          pos,
-          end,
-          intact
-        );
-        pos = mode === 'quick' ? Math.ceil(end / SECTOR_SIZE) * SECTOR_SIZE : end;
-        continue;
-      }
-    }
-
-    // 7. SQLite 3 database
-    if (
-      matchBytes(buffer, pos, [
-        0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0x00,
-      ]) &&
-      pos + 100 <= totalBytes
-    ) {
-      const view = new DataView(buffer.buffer, buffer.byteOffset + pos, 100);
-      let pageSize = view.getUint16(16, false);
-      if (pageSize === 1) pageSize = 65536;
-      const pageCount = view.getUint32(28, false);
-      const calcSize = pageSize * Math.max(1, pageCount);
-      if (calcSize >= 512 && calcSize <= MAX_CARVE_SIZE) {
-        const end = Math.min(totalBytes, pos + calcSize);
-        pushFile(
-          'sqlite',
-          'documents',
-          'application/vnd.sqlite3',
-          pos,
-          end,
-          pos + calcSize <= totalBytes ? 'intact' : 'partial'
-        );
-        pos = mode === 'quick' ? Math.ceil(end / SECTOR_SIZE) * SECTOR_SIZE : end;
-        continue;
+      } else {
+        skippedBroken++;
       }
     }
 
@@ -399,8 +664,8 @@ export async function scanBufferForDeletedFiles(
       if (end - pos >= 32) {
         const decoder = new TextDecoder('utf-8', { fatal: false });
         const txt = decoder.decode(buffer.subarray(pos, end)).trim();
-        if (txt.startsWith('<svg') || (txt.startsWith('<?xml') && txt.includes('<svg'))) {
-          pushFile('svg', 'images', 'image/svg+xml', pos, end, txt.includes('</svg>') ? 'intact' : 'partial');
+        if (txt.startsWith('<svg') && txt.includes('</svg>')) {
+          pushFile('svg', 'images', 'image/svg+xml', pos, end, 'intact');
           pos = Math.ceil(end / SECTOR_SIZE) * SECTOR_SIZE;
           continue;
         } else if (txt.startsWith('{') && txt.endsWith('}')) {
@@ -432,6 +697,7 @@ export async function scanBufferForDeletedFiles(
     totalBytes,
     percent: 100,
     foundCount: files.length,
+    skippedBroken,
     currentSector: Math.floor(totalBytes / SECTOR_SIZE),
   });
 
@@ -444,9 +710,11 @@ export async function scanBufferForDeletedFiles(
       totalFound: files.length,
       intactCount,
       partialCount: files.length - intactCount,
+      skippedBroken,
       totalRecoverableBytes,
       durationMs: Math.max(12, Math.round(performance.now() - startTime)),
       scannedBytes: totalBytes,
+      completedCleanly: true,
     },
   };
 }
@@ -459,10 +727,19 @@ export interface MountedDriveFileEntry {
 
 function classifyByExtension(ext: string): { category: FileCategory; mime: string } {
   const e = ext.toLowerCase();
-  if (['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'bmp'].includes(e)) {
-    return { category: 'images', mime: e === 'svg' ? 'image/svg+xml' : `image/${e === 'jpg' ? 'jpeg' : e}` };
+  if (['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'bmp', 'heic'].includes(e)) {
+    return {
+      category: 'images',
+      mime: e === 'svg' ? 'image/svg+xml' : `image/${e === 'jpg' ? 'jpeg' : e}`,
+    };
   }
-  if (['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'sqlite'].includes(e)) {
+  if (['mp4', 'mov', 'm4v', 'avi', 'mkv', '3gp', 'webm'].includes(e)) {
+    return {
+      category: 'videos',
+      mime: e === 'mov' ? 'video/quicktime' : 'video/mp4',
+    };
+  }
+  if (['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt'].includes(e)) {
     return {
       category: 'documents',
       mime: e === 'pdf' ? 'application/pdf' : 'application/octet-stream',
@@ -471,8 +748,8 @@ function classifyByExtension(ext: string): { category: FileCategory; mime: strin
   if (['zip', 'rar', '7z', 'tar', 'gz'].includes(e)) {
     return { category: 'archives', mime: 'application/zip' };
   }
-  if (['mp4', 'mov', 'avi', 'mkv', 'mp3', 'wav', 'flac'].includes(e)) {
-    return { category: 'media', mime: 'application/octet-stream' };
+  if (['mp3', 'wav', 'flac', 'm4a', 'ogg'].includes(e)) {
+    return { category: 'audio', mime: 'audio/wav' };
   }
   return { category: 'text', mime: 'text/plain;charset=utf-8' };
 }
@@ -484,18 +761,27 @@ function isTrashOrFragmentPath(relPath: string, fileName: string): boolean {
     lower.includes('$recycle.bin') ||
     lower.includes('.trashes') ||
     lower.includes('.trash') ||
-    lower.includes('recycler') ||
+    lower.includes('.thumbnails') ||
+    lower.includes('lost.dir') ||
     lower.includes('found.000') ||
+    fn.startsWith('.trashed-') ||
     fn.endsWith('.chk') ||
     fn.endsWith('.tmp') ||
     fn.endsWith('.bak')
   );
 }
 
+function yearMonthFromTimestamp(ms: number): string {
+  if (!ms || ms < 946684800000) return 'Без_даты';
+  const dt = new Date(ms);
+  const y = dt.getFullYear();
+  if (y < 2000 || y > 2040) return 'Без_даты';
+  return `${y}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
+}
+
 /**
- * Scans files from a mounted USB flash drive or folder selected via browser picker.
- * Checks Trash / Recycle Bin / FOUND.000 fragments, carves inside raw/chk/img blobs,
- * and indexes recoverable files offline.
+ * Scans files from a connected USB flash drive or Android/Phone folder offline,
+ * sorting recovered photos/videos into Фото/ГГГГ-ММ and Видео/ГГГГ-ММ.
  */
 export async function scanMountedDriveFiles(
   entries: MountedDriveFileEntry[],
@@ -506,6 +792,7 @@ export async function scanMountedDriveFiles(
   const startTime = performance.now();
   const totalBytes = entries.reduce((sum, e) => sum + e.file.size, 0) || 1;
   let scannedBytes = 0;
+  let skippedBroken = 0;
   const recovered: RecoveredFile[] = [];
 
   for (let i = 0; i < entries.length; i++) {
@@ -523,11 +810,11 @@ export async function scanMountedDriveFiles(
       lowerName.endsWith('.chk');
     const isTrash = isTrashOrFragmentPath(entry.relativePath, entry.name);
 
-    // Cap single file read at 64 MB in browser memory
     if (entry.file.size > 0 && entry.file.size <= 64 * 1024 * 1024) {
       const buf = new Uint8Array(await entry.file.arrayBuffer());
       if (isRawContainer) {
         const carved = await scanBufferForDeletedFiles(buf, mode, undefined, signal);
+        skippedBroken += carved.summary.skippedBroken;
         for (const cf of carved.files) {
           recovered.push({
             ...cf,
@@ -536,14 +823,24 @@ export async function scanMountedDriveFiles(
           });
         }
       } else if (isTrash || mode === 'deep' || entries.length <= 500) {
-        const dotIdx = entry.name.lastIndexOf('.');
-        const ext = dotIdx > 0 ? entry.name.slice(dotIdx + 1).toLowerCase() : 'bin';
+        const cleanName = entry.name.replace(/^\.trashed-\d+-/, '');
+        const dotIdx = cleanName.lastIndexOf('.');
+        const ext = dotIdx > 0 ? cleanName.slice(dotIdx + 1).toLowerCase() : 'bin';
         const info = classifyByExtension(ext);
+        const dateFolder =
+          ext === 'jpg' || ext === 'jpeg'
+            ? extractExifYearMonth(buf) !== 'Без_даты'
+              ? extractExifYearMonth(buf)
+              : yearMonthFromTimestamp(entry.file.lastModified)
+            : yearMonthFromTimestamp(entry.file.lastModified);
+
         recovered.push({
-          id: `usb-file-${i}-${entry.name}`,
-          name: entry.name,
+          id: `usb-file-${i}-${cleanName}`,
+          name: cleanName,
           extension: ext,
           category: info.category,
+          folderPath: buildFolderPath(info.category, ext, dateFolder),
+          dateFolder,
           mimeType: info.mime,
           size: entry.file.size,
           offset: i * 512,
@@ -562,6 +859,7 @@ export async function scanMountedDriveFiles(
       totalBytes,
       percent: Math.min(99, Math.round((scannedBytes / totalBytes) * 100)),
       foundCount: recovered.length,
+      skippedBroken,
       currentSector: i + 1,
     });
     if (i % 10 === 0) {
@@ -574,10 +872,10 @@ export async function scanMountedDriveFiles(
     totalBytes,
     percent: 100,
     foundCount: recovered.length,
+    skippedBroken,
     currentSector: entries.length,
   });
 
-  // Sort trash & carved files first
   recovered.sort((a, b) => {
     const score = (m: RecoveredFile['sourceMethod']) =>
       m === 'trash_dir' ? 0 : m === 'fat_deleted' ? 1 : m === 'signature' ? 2 : 3;
@@ -593,9 +891,11 @@ export async function scanMountedDriveFiles(
       totalFound: recovered.length,
       intactCount,
       partialCount: recovered.length - intactCount,
+      skippedBroken,
       totalRecoverableBytes,
       durationMs: Math.max(12, Math.round(performance.now() - startTime)),
       scannedBytes: totalBytes,
+      completedCleanly: true,
     },
   };
 }

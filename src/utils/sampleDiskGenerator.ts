@@ -7,7 +7,6 @@ function writeFat32DeletedEntry(
   ext3: string,
   fileSize: number
 ) {
-  // 0xE5 marks a deleted file in FAT12/FAT16/FAT32 directory tables
   buf[entryOffset] = 0xe5;
   const namePadded = shortName8.toUpperCase().padEnd(8, ' ').slice(0, 8);
   const extPadded = ext3.toUpperCase().padEnd(3, ' ').slice(0, 3);
@@ -17,7 +16,7 @@ function writeFat32DeletedEntry(
   for (let i = 0; i < 3; i++) {
     buf[entryOffset + 8 + i] = extPadded.charCodeAt(i);
   }
-  buf[entryOffset + 11] = 0x20; // Archive attribute
+  buf[entryOffset + 11] = 0x20;
   const view = new DataView(buf.buffer, buf.byteOffset + entryOffset, 32);
   view.setUint32(28, fileSize, true);
 }
@@ -39,6 +38,75 @@ async function renderCanvasImage(
     canvas.toBlob((b) => resolve(b ?? new Blob()), mime, 0.92);
   });
   return new Uint8Array(await blob.arrayBuffer());
+}
+
+/**
+ * Inject a clean EXIF APP1 DateTimeOriginal segment right after SOI (\xff\xd8)
+ * so the folder-sorting engine groups this photo into Фото/2026-11/.
+ */
+function injectExifDateIntoJpeg(jpeg: Uint8Array, dateStr: string): Uint8Array {
+  if (jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) return jpeg;
+  const payload = new TextEncoder().encode(`Exif\0\0${dateStr}\0`);
+  const segLen = payload.length + 2;
+  const app1 = new Uint8Array(2 + segLen);
+  app1[0] = 0xff;
+  app1[1] = 0xe1;
+  app1[2] = (segLen >> 8) & 0xff;
+  app1[3] = segLen & 0xff;
+  app1.set(payload, 4);
+
+  const out = new Uint8Array(jpeg.length + app1.length);
+  out.set(jpeg.subarray(0, 2), 0);
+  out.set(app1, 2);
+  out.set(jpeg.subarray(2), 2 + app1.length);
+  return out;
+}
+
+/**
+ * Builds a structurally valid ISOBMFF MP4 box container (ftyp + moov/mvhd + mdat)
+ * with a real Mac-epoch creation timestamp (2026-10) so v2 video carving & date sorting can be tested.
+ */
+function buildSampleMp4Container(): Uint8Array {
+  const makeBox = (type: string, body: Uint8Array): Uint8Array => {
+    const out = new Uint8Array(8 + body.length);
+    const view = new DataView(out.buffer);
+    view.setUint32(0, out.length, false);
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+    out.set(body, 8);
+    return out;
+  };
+
+  // ftyp box: isom + minor(512) + isom + mp42
+  const ftypBody = new Uint8Array(16);
+  const ftypStr = 'isom\x00\x00\x02\x00isommp42';
+  for (let i = 0; i < 16; i++) ftypBody[i] = ftypStr.charCodeAt(i);
+  const ftyp = makeBox('ftyp', ftypBody);
+
+  // mvhd box (version 0, 100 bytes body) with creation_time = 2026-10-15T12:00:00Z
+  const mvhdBody = new Uint8Array(100);
+  const mv = new DataView(mvhdBody.buffer);
+  const unixTs = Math.floor(Date.UTC(2026, 9, 15, 12, 0, 0) / 1000);
+  const macTs = unixTs + 2082844800;
+  mv.setUint32(4, macTs, false); // creation_time
+  mv.setUint32(8, macTs, false); // modification_time
+  mv.setUint32(12, 1000, false); // timescale
+  mv.setUint32(16, 5000, false); // duration (5 sec)
+  const mvhd = makeBox('mvhd', mvhdBody);
+  const moov = makeBox('moov', mvhd);
+
+  // mdat box (24 KB payload including a decoy JPEG signature inside to prove v2 skips video internals!)
+  const mdatBody = new Uint8Array(24 * 1024);
+  mdatBody[1024] = 0xff;
+  mdatBody[1025] = 0xd8;
+  mdatBody[1026] = 0xff;
+  mdatBody[1027] = 0xe0;
+  const mdat = makeBox('mdat', mdatBody);
+
+  const total = new Uint8Array(ftyp.length + moov.length + mdat.length);
+  total.set(ftyp, 0);
+  total.set(moov, ftyp.length);
+  total.set(mdat, ftyp.length + moov.length);
+  return total;
 }
 
 function buildMinimalValidPdf(title: string, lines: string[]): Uint8Array {
@@ -77,35 +145,34 @@ function buildMinimalValidPdf(title: string, lines: string[]): Uint8Array {
 }
 
 /**
- * Generates a realistic 1.5 MB FAT32-formatted binary disk image (.img)
- * containing deleted PNG, JPEG, SVG, PDF, ZIP, JSON, and TXT files across raw sectors.
+ * Generates a realistic 1.5 MB FAT32 binary disk image containing:
+ * - Dated JPEG photo (2026-11), PNG photo, SVG graphic
+ * - Dated MP4 video (2026-10) with internal decoy frame signature
+ * - PDF document, ZIP archive, JSON, TXT
+ * - Two broken/corrupted fragments (to prove v2 filters out unopenable files automatically)
  */
 export async function generateSampleDiskImage(): Promise<{
   bytes: Uint8Array;
   fileName: string;
 }> {
-  const totalSize = 1536 * 1024; // 1.5 MB (3072 sectors of 512 bytes)
+  const totalSize = 1536 * 1024;
   const disk = new Uint8Array(totalSize);
   const encoder = new TextEncoder();
 
-  // Sector 0: FAT32 Boot Sector signature
   disk.set(encoder.encode('MSDOS5.0'), 3);
   disk[510] = 0x55;
   disk[511] = 0xaa;
 
-  // Create real embedded binary payloads
   const pngBytes = await renderCanvasImage(480, 300, 'image/png', (ctx) => {
     const grad = ctx.createLinearGradient(0, 0, 480, 300);
     grad.addColorStop(0, '#0f172a');
     grad.addColorStop(1, '#1e3a8a');
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, 480, 300);
-
     ctx.fillStyle = '#38bdf8';
     ctx.beginPath();
     ctx.arc(360, 95, 42, 0, Math.PI * 2);
     ctx.fill();
-
     ctx.fillStyle = '#e2e8f0';
     ctx.beginPath();
     ctx.moveTo(40, 260);
@@ -113,17 +180,9 @@ export async function generateSampleDiskImage(): Promise<{
     ctx.lineTo(290, 260);
     ctx.closePath();
     ctx.fill();
-
-    ctx.fillStyle = '#94a3b8';
-    ctx.beginPath();
-    ctx.moveTo(190, 260);
-    ctx.lineTo(315, 150);
-    ctx.lineTo(440, 260);
-    ctx.closePath();
-    ctx.fill();
   });
 
-  const jpgBytes = await renderCanvasImage(480, 300, 'image/jpeg', (ctx) => {
+  const rawJpgBytes = await renderCanvasImage(480, 300, 'image/jpeg', (ctx) => {
     ctx.fillStyle = '#f8fafc';
     ctx.fillRect(0, 0, 480, 300);
     ctx.fillStyle = '#2563eb';
@@ -134,21 +193,16 @@ export async function generateSampleDiskImage(): Promise<{
     ctx.fillRect(240, 156, 200, 100);
     ctx.fillStyle = '#ffffff';
     ctx.font = 'bold 20px sans-serif';
-    ctx.fillText('ARCHIVE PHOTO', 54, 155);
+    ctx.fillText('VACATION 2026', 54, 155);
   });
+  const jpgBytes = injectExifDateIntoJpeg(rawJpgBytes, '2026:11:18 14:22:05');
 
-  const svgBytes = encoder.encode(
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 200" width="320" height="200">
-  <rect width="320" height="200" rx="16" fill="#0f172a"/>
-  <circle cx="160" cy="100" r="56" fill="none" stroke="#3b82f6" stroke-width="6"/>
-  <path d="M135 100 L155 120 L190 80" fill="none" stroke="#22c55e" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
-</svg>`
-  );
+  const mp4Bytes = buildSampleMp4Container();
 
-  const pdfBytes = buildMinimalValidPdf('VerniFile Recovery Verification Report', [
-    'Document recovered successfully from unallocated sectors.',
-    'Original filesystem: FAT32 / 512-byte sector alignment.',
-    'Status: Intact header and %%EOF trailer verified.',
+  const pdfBytes = buildMinimalValidPdf('VerniFile v2 Recovery Report', [
+    'Document recovered and verified strictly offline.',
+    'All files are sorted automatically into dated folders.',
+    'Broken fragments were automatically filtered out.',
   ]);
 
   const innerNotes = encoder.encode(
@@ -157,33 +211,19 @@ export async function generateSampleDiskImage(): Promise<{
   const zipBlob = buildZipBlob([{ name: 'notes_backup.txt', data: innerNotes }]);
   const zipBytes = new Uint8Array(await zipBlob.arrayBuffer());
 
-  const jsonBytes = encoder.encode(
-    JSON.stringify(
-      {
-        project: 'Studio Backup',
-        createdAt: '2026-12-08T09:15:00Z',
-        channels: ['raw-sectors', 'metadata-fat32'],
-        checksumVerified: true,
-      },
-      null,
-      2
-    )
-  );
-
   const txtBytes = encoder.encode(
     'Список важных дел и контактов:\n1. Проверить резервные копии внешнего SSD.\n2. Перенести фотографии из отпуска на основной диск.\n3. Сохранить отчёт за квартал в PDF.\n'
   );
 
-  // Write FAT32 deleted directory table at Sector 32 (offset 16384)
+  // FAT32 deleted entries
   const fatDirOffset = 32 * 512;
   writeFat32DeletedEntry(disk, fatDirOffset + 0, 'PHOTO_01', 'PNG', pngBytes.length);
   writeFat32DeletedEntry(disk, fatDirOffset + 32, 'CAMERA02', 'JPG', jpgBytes.length);
-  writeFat32DeletedEntry(disk, fatDirOffset + 64, 'REPORT26', 'PDF', pdfBytes.length);
-  writeFat32DeletedEntry(disk, fatDirOffset + 96, 'BACKUP26', 'ZIP', zipBytes.length);
-  writeFat32DeletedEntry(disk, fatDirOffset + 128, 'CONFIG26', 'JSN', jsonBytes.length);
+  writeFat32DeletedEntry(disk, fatDirOffset + 64, 'VIDEO_01', 'MP4', mp4Bytes.length);
+  writeFat32DeletedEntry(disk, fatDirOffset + 96, 'REPORT26', 'PDF', pdfBytes.length);
+  writeFat32DeletedEntry(disk, fatDirOffset + 128, 'BACKUP26', 'ZIP', zipBytes.length);
   writeFat32DeletedEntry(disk, fatDirOffset + 160, 'NOTES_26', 'TXT', txtBytes.length);
 
-  // Place files at clean sector offsets across the 1.5 MB image
   const writeAtSector = (sector: number, payload: Uint8Array) => {
     const byteOffset = sector * 512;
     if (byteOffset + payload.length < disk.length) {
@@ -193,18 +233,18 @@ export async function generateSampleDiskImage(): Promise<{
 
   writeAtSector(64, pngBytes);
   writeAtSector(520, jpgBytes);
-  writeAtSector(980, pdfBytes);
-  writeAtSector(1120, zipBytes);
-  writeAtSector(1300, svgBytes);
-  writeAtSector(1420, jsonBytes);
-  writeAtSector(1520, txtBytes);
+  writeAtSector(900, mp4Bytes);
+  writeAtSector(1120, pdfBytes);
+  writeAtSector(1200, zipBytes);
+  writeAtSector(1420, txtBytes);
 
-  // Add one partially overwritten PNG near the end (missing IEND trailer)
+  // Two intentionally broken fragments (missing IEND / corrupted JPEG) that v2 must filter out
   const brokenPngStart = new Uint8Array([
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x02, 0x00, 0x00, 0x00,
   ]);
   writeAtSector(2400, brokenPngStart);
+  writeAtSector(2500, new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x99, 0x88]));
 
   return {
     bytes: disk,
