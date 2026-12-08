@@ -1,0 +1,80 @@
+name: Build Offline Desktop Releases
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+      - name: Build Windows Executable
+        run: pyinstaller --noconfirm --onefile --windowed --name "VerniFile_Windows" desktop/vernifile_desktop.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VerniFile_Windows
+          path: dist/VerniFile_Windows.exe
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install PyInstaller
+        run: python3 -m pip install --upgrade pip pyinstaller
+      - name: Build macOS App
+        run: |
+          pyinstaller --noconfirm --onefile --windowed --name "VerniFile_macOS" desktop/vernifile_desktop.py
+          cd dist && zip -r VerniFile_macOS.zip VerniFile_macOS.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VerniFile_macOS
+          path: dist/VerniFile_macOS.zip
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Tkinter and PyInstaller
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk
+          python3 -m pip install --upgrade pip pyinstaller
+      - name: Build Linux Binary
+        run: pyinstaller --noconfirm --onefile --windowed --name "VerniFile_Linux" desktop/vernifile_desktop.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VerniFile_Linux
+          path: dist/VerniFile_Linux
+
+  publish-release:
+    needs: [build-windows, build-macos, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-artifacts/VerniFile_Windows/VerniFile_Windows.exe
+            release-artifacts/VerniFile_macOS/VerniFile_macOS.zip
+            release-artifacts/VerniFile_Linux/VerniFile_Linux

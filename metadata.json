@@ -1,0 +1,6 @@
+{
+  "name": "ДискСпас — Восстановление удалённых файлов",
+  "description": "Простая кроссплатформенная утилита для поиска и восстановления удалённых файлов с дисков и образов для Windows, macOS и Linux.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

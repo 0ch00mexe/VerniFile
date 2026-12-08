@@ -1,0 +1,228 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { X, Download, CheckCircle2, AlertTriangle } from 'lucide-react';
+import { RecoveredFile, formatBytes } from '../utils/recoveryEngine';
+
+interface FilePreviewModalProps {
+  file: RecoveredFile | null;
+  onClose: () => void;
+  onDownload: (file: RecoveredFile) => void;
+}
+
+function buildHexLines(data: Uint8Array, limit = 512): string[] {
+  const slice = data.subarray(0, Math.min(data.length, limit));
+  const lines: string[] = [];
+  for (let offset = 0; offset < slice.length; offset += 16) {
+    const row = slice.subarray(offset, offset + 16);
+    const addr = offset.toString(16).padStart(6, '0').toUpperCase();
+    const hexParts: string[] = [];
+    let ascii = '';
+    for (let i = 0; i < 16; i++) {
+      if (i < row.length) {
+        const b = row[i];
+        hexParts.push(b.toString(16).padStart(2, '0').toUpperCase());
+        ascii += b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : '.';
+      } else {
+        hexParts.push('  ');
+        ascii += ' ';
+      }
+    }
+    lines.push(`${addr}  ${hexParts.slice(0, 8).join(' ')}  ${hexParts.slice(8).join(' ')}  |${ascii}|`);
+  }
+  return lines;
+}
+
+export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
+  file,
+  onClose,
+  onDownload,
+}) => {
+  const [viewTab, setViewTab] = useState<'preview' | 'hex'>('preview');
+
+  const blobUrl = useMemo(() => {
+    if (!file) return null;
+    const blob = new Blob([file.data as unknown as BlobPart], { type: file.mimeType });
+    return URL.createObjectURL(blob);
+  }, [file]);
+
+  useEffect(() => {
+    return () => {
+      if (blobUrl) URL.revokeObjectURL(blobUrl);
+    };
+  }, [blobUrl]);
+
+  useEffect(() => {
+    setViewTab('preview');
+  }, [file?.id]);
+
+  useEffect(() => {
+    if (!file) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [file, onClose]);
+
+  const textPreview = useMemo(() => {
+    if (!file) return '';
+    if (file.extension === 'txt' || file.extension === 'json' || file.extension === 'svg') {
+      const decoder = new TextDecoder('utf-8', { fatal: false });
+      return decoder.decode(file.data.subarray(0, 32768));
+    }
+    return '';
+  }, [file]);
+
+  const hexLines = useMemo(() => {
+    if (!file) return [];
+    return buildHexLines(file.data, 512);
+  }, [file]);
+
+  if (!file) return null;
+
+  const isImage = ['png', 'jpg', 'gif', 'svg'].includes(file.extension);
+  const isText = ['txt', 'json'].includes(file.extension);
+  const isPdf = file.extension === 'pdf';
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4"
+      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="preview-modal-title"
+    >
+      <div
+        className="w-full max-w-3xl bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden flex flex-col max-h-[88vh]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-4 px-6 py-4 border-b border-slate-200">
+          <div className="min-w-0">
+            <h3
+              id="preview-modal-title"
+              className="text-base font-semibold text-slate-900 truncate"
+            >
+              {file.name}
+            </h3>
+            <div className="flex items-center gap-2 text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
+              <span>{file.extension.toUpperCase()}</span>
+              <span aria-hidden="true">·</span>
+              <span>{formatBytes(file.size)}</span>
+              <span aria-hidden="true">·</span>
+              <span>Сектор {file.sector} (0x{file.offset.toString(16).toUpperCase()})</span>
+              <span aria-hidden="true">·</span>
+              <span
+                className={`inline-flex items-center gap-1 font-sans font-medium ${
+                  file.integrity === 'intact' ? 'text-green-700' : 'text-amber-700'
+                }`}
+              >
+                {file.integrity === 'intact' ? (
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Целый
+                  </>
+                ) : (
+                  <>
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    Частичный
+                  </>
+                )}
+              </span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-2 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors focus-visible:outline-2 focus-visible:outline-blue-600"
+            aria-label="Закрыть предпросмотр"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="flex items-center justify-between px-6 py-2.5 bg-slate-50 border-b border-slate-200">
+          <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+            <button
+              type="button"
+              onClick={() => setViewTab('preview')}
+              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                viewTab === 'preview'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Предпросмотр
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewTab('hex')}
+              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                viewTab === 'hex'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Байты (Hex)
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onDownload(file)}
+            className="inline-flex items-center gap-2 px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Сохранить файл
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-auto p-6 bg-slate-50/50">
+          {viewTab === 'hex' ? (
+            <div className="bg-slate-900 text-slate-100 rounded-lg p-4 font-mono text-xs leading-6 overflow-x-auto">
+              {hexLines.map((line, idx) => (
+                <div key={idx} className="whitespace-pre">
+                  {line}
+                </div>
+              ))}
+              {file.data.length > 512 && (
+                <div className="mt-3 pt-2 border-t border-slate-800 text-slate-400">
+                  Показаны первые 512 байт из {formatBytes(file.size)}.
+                </div>
+              )}
+            </div>
+          ) : isImage && blobUrl ? (
+            <div className="flex items-center justify-center bg-white border border-slate-200 rounded-lg p-6 min-h-[260px]">
+              <img
+                src={blobUrl}
+                alt={file.name}
+                referrerPolicy="no-referrer"
+                className="max-w-full max-h-[420px] object-contain rounded"
+              />
+            </div>
+          ) : isText ? (
+            <pre className="bg-white border border-slate-200 rounded-lg p-5 font-mono text-xs text-slate-800 whitespace-pre-wrap leading-relaxed overflow-x-auto">
+              {textPreview}
+            </pre>
+          ) : isPdf && blobUrl ? (
+            <div className="bg-white border border-slate-200 rounded-lg overflow-hidden h-[420px]">
+              <iframe
+                src={blobUrl}
+                title={file.name}
+                className="w-full h-full border-0"
+              />
+            </div>
+          ) : (
+            <div className="bg-white border border-slate-200 rounded-lg p-8 text-center">
+              <p className="text-sm font-medium text-slate-900">
+                Предпросмотр для формата .{file.extension} не поддерживается в браузере
+              </p>
+              <p className="text-xs text-slate-500 mt-1.5">
+                Вы можете проверить заголовок во вкладке «Байты (Hex)» или сразу сохранить файл на диск.
+              </p>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
