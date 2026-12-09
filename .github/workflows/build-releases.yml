@@ -24,11 +24,39 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install PyInstaller and Windows WPD MTP support
-        run: python -m pip install --upgrade pip pyinstaller comtypes mtp
-      - name: Verify Windows WPD MTP module
-        run: python -c "import comtypes, mtp.win_access as w; print('WPD MTP OK:', hasattr(w, 'get_portable_devices'))"
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip pyinstaller "comtypes>=1.4.10"
+          git clone --depth 1 https://github.com/Heribert17/mtp.git _wpd_mtp
+          @'
+          import importlib.util, pathlib, py_compile, shutil, subprocess, sys, sysconfig
+
+          repo = pathlib.Path("_wpd_mtp")
+          if (repo / "pyproject.toml").exists() or (repo / "setup.py").exists():
+              subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", str(repo)], check=False)
+
+          if importlib.util.find_spec("mtp.win_access") is None:
+              matches = list(repo.rglob("win_access.py"))
+              assert matches, f"win_access.py not found in {list(repo.rglob('*.py'))}"
+              src_dir = matches[0].parent
+              dst_dir = pathlib.Path(sysconfig.get_paths()["purelib"]) / "mtp"
+              dst_dir.mkdir(parents=True, exist_ok=True)
+              for py_file in src_dir.glob("*.py"):
+                  if py_file.name in ("linux_access.py", "dialog.py"):
+                      continue
+                  shutil.copy2(py_file, dst_dir / py_file.name)
+              init_py = dst_dir / "__init__.py"
+              if not init_py.exists():
+                  init_py.write_text("", encoding="utf-8")
+
+          shutil.rmtree(repo, ignore_errors=True)
+          spec = importlib.util.find_spec("mtp.win_access")
+          assert spec and spec.origin, "mtp.win_access missing after install"
+          py_compile.compile(spec.origin, doraise=True)
+          print("WPD MTP OK:", spec.origin)
+          '@ | python -
       - name: Build VerniFile v3 Windows Executable
-        run: pyinstaller --noconfirm --onefile --windowed --collect-all mtp --collect-all comtypes --name "VerniFile_v3_Windows" desktop/vernifile_v3.py
+        run: pyinstaller --noconfirm --onefile --windowed --hidden-import mtp --hidden-import mtp.win_access --collect-all comtypes --name "VerniFile_v3_Windows" desktop/vernifile_v3.py
       - uses: actions/upload-artifact@v4
         with:
           name: VerniFile_v3_Windows
