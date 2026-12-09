@@ -351,6 +351,34 @@ def find_huawei_hisuite_backup_dirs():
     return found
 
 
+def _win_com_init():
+    """Safely initialize COM on the current thread without clobbering existing apartments."""
+    try:
+        ole32 = ctypes.windll.ole32
+        # Try MTA (0) first (preferred by WPD), fall back to STA (2)
+        hr = ole32.CoInitializeEx(None, 0)
+        if hr in (0, 1):  # S_OK or S_FALSE
+            return True
+        if hr == -2147417850:  # RPC_E_CHANGED_MODE — already initialized in another mode
+            return False
+        hr2 = ole32.CoInitializeEx(None, 2)
+        return hr2 in (0, 1)
+    except Exception:
+        return False
+
+
+def _win_com_uninit(should_uninit: bool):
+    if not should_uninit:
+        return
+    # Never tear down COM on the main Tkinter thread
+    if threading.current_thread() is threading.main_thread():
+        return
+    try:
+        ctypes.windll.ole32.CoUninitialize()
+    except Exception:
+        pass
+
+
 def _load_win_wpd_module():
     """
     Load native Windows Portable Devices (WPD / PortableDeviceApi.dll) backend via mtp + comtypes.
@@ -371,6 +399,41 @@ def _load_win_wpd_module():
         return None
 
 
+def _dismiss_win_mtp_error_popups(stop_evt: threading.Event):
+    """
+    Silently closes Windows Explorer's modal MTP copy-error dialog
+    ('Ошибка при копировании файла или папки' / 'Error Copying File or Folder')
+    if Shell.Application CopyHere triggers one on a locked system/cache file.
+    """
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowW.restype = wintypes.HWND
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.PostMessageW.restype = wintypes.BOOL
+        titles = (
+            "Ошибка при копировании файла или папки",
+            "Error Copying File or Folder",
+            "Ошибка копирования файла или папки",
+        )
+        WM_CLOSE = 0x0010
+        while not stop_evt.is_set():
+            for title in titles:
+                try:
+                    hwnd = user32.FindWindowW("#32770", title)
+                    if hwnd:
+                        user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+                except Exception:
+                    pass
+            stop_evt.wait(0.08)
+    except Exception:
+        pass
+
+
 def find_windows_mtp_devices():
     """
     Detect connected Android/Huawei/HarmonyOS/iPhone MTP portable devices on Windows.
@@ -384,9 +447,7 @@ def find_windows_mtp_devices():
     if win_access is not None:
         co_init = False
         try:
-            import comtypes
-            comtypes.CoInitialize()
-            co_init = True
+            co_init = _win_com_init()
             wpd_devs = win_access.get_portable_devices()
             devices = []
             for d in wpd_devs or []:
@@ -394,6 +455,10 @@ def find_windows_mtp_devices():
                     name = str(getattr(d, "name", "") or "").strip()
                     desc = str(getattr(d, "description", "") or "").strip()
                     dev_id = str(getattr(d, "devicename", "") or getattr(d, "serialnumber", "") or name or desc).strip()
+                    low_all = f"{name} {desc} {dev_id}".lower()
+                    # Skip virtual CD-ROMs (like Huawei HiSuite CD image) if exposed via WPD
+                    if any(k in low_all for k in ("cd-rom", "cdrom", "cdfs", "hisuite")) and "mtp" not in low_all:
+                        continue
                     label = name or desc or "Телефон MTP"
                     if desc and desc.lower() != label.lower() and desc.lower() not in label.lower():
                         label = f"{label} ({desc})"
@@ -409,12 +474,7 @@ def find_windows_mtp_devices():
         except Exception:
             pass
         finally:
-            if co_init:
-                try:
-                    import comtypes
-                    comtypes.CoUninitialize()
-                except Exception:
-                    pass
+            _win_com_uninit(co_init)
 
     ps_script = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
@@ -3460,27 +3520,88 @@ class VerniFileV3App:
             re.IGNORECASE,
         )
 
+        def _extract_wpd_children(node):
+            if node is None:
+                return []
+            if isinstance(node, (list, tuple)):
+                return list(node)
+            if hasattr(node, "get_children") and callable(node.get_children):
+                try:
+                    res = node.get_children()
+                    return list(res) if res else []
+                except Exception:
+                    return []
+            ch_attr = getattr(node, "children", None)
+            if callable(ch_attr):
+                try:
+                    res = ch_attr()
+                    return list(res) if res else []
+                except Exception:
+                    return []
+            if isinstance(ch_attr, (list, tuple)):
+                return list(ch_attr)
+            return []
+
+        def _get_wpd_storages(dev_obj):
+            if dev_obj is None:
+                return []
+            for attempt in range(2):
+                try:
+                    if hasattr(dev_obj, "get_content") and callable(dev_obj.get_content):
+                        rc = dev_obj.get_content()
+                        ch = _extract_wpd_children(rc)
+                        if ch:
+                            return ch
+                except Exception:
+                    pass
+                try:
+                    ch2 = _extract_wpd_children(dev_obj)
+                    if ch2:
+                        return ch2
+                except Exception:
+                    pass
+                if attempt == 0 and hasattr(dev_obj, "open") and callable(dev_obj.open):
+                    try:
+                        dev_obj.open()
+                    except Exception:
+                        pass
+                else:
+                    break
+            return []
+
         try:
-            comtypes.CoInitialize()
-            co_init = True
+            co_init = _win_com_init()
             self.root.after(0, self.status_var.set, f"Прямое WPD-подключение к телефону {mtp_name}...")
 
             devs = win_access.get_portable_devices() or []
             if not devs:
                 return False, 0, False
 
+            # Rank matched devices first, then try all others in case Huawei exposes multiple WPD endpoints
+            preferred = []
+            others = []
             for d in devs:
                 d_id = str(getattr(d, "devicename", "") or getattr(d, "serialnumber", "") or "")
                 d_name = str(getattr(d, "name", "") or "")
                 d_desc = str(getattr(d, "description", "") or "")
-                if mtp_path and d_id and (d_id == mtp_path or d_id.lower() in mtp_path.lower()):
-                    dev = d
+                is_match = False
+                if mtp_path and d_id and (d_id == mtp_path or d_id.lower() in mtp_path.lower() or mtp_path.lower() in d_id.lower()):
+                    is_match = True
+                elif mtp_name and (
+                    d_name == mtp_name
+                    or (d_name and d_name.lower() in mtp_name.lower())
+                    or (d_desc and d_desc.lower() in mtp_name.lower())
+                ):
+                    is_match = True
+                (preferred if is_match else others).append(d)
+
+            top_children = []
+            for cand in preferred + others:
+                ch = _get_wpd_storages(cand)
+                if ch:
+                    dev = cand
+                    top_children = ch
                     break
-                if mtp_name and (d_name == mtp_name or (d_name and d_name in mtp_name) or (d_desc and d_desc in mtp_name)):
-                    dev = d
-                    break
-            if dev is None:
-                dev = devs[0]
 
             # Close unused device handles
             for d in devs:
@@ -3490,22 +3611,9 @@ class VerniFileV3App:
                     except Exception:
                         pass
 
-            root_content = dev.get_content()
-            if root_content is None:
-                return False, 0, False
-
-            top_children = root_content.get_children() if hasattr(root_content, "get_children") else []
             if not top_children:
-                self.root.after(
-                    0,
-                    messagebox.showwarning,
-                    "Память телефона закрыта",
-                    f"Телефон «{mtp_name}» подключён, но не открыл доступ к памяти.\n\n"
-                    "1. Разблокируйте экран телефона.\n"
-                    "2. В шторке USB выберите «Передача файлов» (MTP).\n"
-                    "3. Нажмите «Начать восстановление» ещё раз.",
-                )
-                return True, 0, False
+                # Never block fallback! Let Shell.Application MTP walker try next.
+                return False, 0, False
 
             def is_wpd_dir(item, depth: int) -> bool:
                 if depth == 0:
@@ -3533,9 +3641,8 @@ class VerniFileV3App:
                         min(95.0, 5.0 + (files_processed % 90)),
                         f"Телефон ({mtp_name}): папка {rel_path} · Сохранено: {self.found_count}",
                     )
-                try:
-                    children = node.get_children() or []
-                except Exception:
+                children = _extract_wpd_children(node)
+                if not children:
                     return
 
                 for item in children:
@@ -3626,11 +3733,7 @@ class VerniFileV3App:
                     dev.close()
                 except Exception:
                     pass
-            if co_init:
-                try:
-                    comtypes.CoUninitialize()
-                except Exception:
-                    pass
+            _win_com_uninit(co_init)
 
     def _win_mtp_worker(self, src: dict, out_dir: str, want_cats: set):
         """
@@ -3733,35 +3836,57 @@ function Open-ShellFolder($item) {
 }
 
 $pc = $sh.Namespace(17)
-$devItem = $null
-foreach ($it in $pc.Items()) {
-    if ($it.Path -eq $TargetPath) { $devItem = $it; break }
-}
-if (-not $devItem) {
-    foreach ($it in $pc.Items()) {
-        if (-not $it.IsFileSystem -and $it.Name -eq $TargetName) { $devItem = $it; break }
+$candidates = @()
+$seenPaths = @{}
+function Add-Candidate($item) {
+    if (-not $item) { return }
+    $key = if ($item.Path) { [string]$item.Path } else { [string]$item.Name }
+    if ($key -and -not $seenPaths.ContainsKey($key)) {
+        $seenPaths[$key] = $true
+        $script:candidates += $item
     }
 }
-if (-not $devItem) {
-    foreach ($it in $pc.Items()) {
-        if (-not $it.IsFileSystem -and $it.Path -and ($it.Path.ToLower() -like '*usb#*' -or $it.Path.ToLower() -like '*wpd*')) {
-            $devItem = $it; break
+
+$pcItems = @()
+try { $pcItems = @($pc.Items()) } catch { $pcItems = @() }
+foreach ($it in $pcItems) {
+    if ($TargetPath -and $it.Path -and ($it.Path -eq $TargetPath -or $it.Path.ToLower().Contains($TargetPath.ToLower()))) { Add-Candidate $it }
+}
+foreach ($it in $pcItems) {
+    if (-not $it.IsFileSystem -and $TargetName -and $it.Name -and ($it.Name -eq $TargetName -or $TargetName.ToLower().Contains($it.Name.ToLower()))) { Add-Candidate $it }
+}
+foreach ($it in $pcItems) {
+    if (-not $it.IsFileSystem -and $it.Path) {
+        $p = $it.Path.ToLower()
+        $t = if ($it.Type) { [string]$it.Type } else { '' }
+        if ($p -like '*usb#*' -or $p -like '*wpdbusenum*' -or $p -like '*wpd*' -or $t -match 'Mobile|Phone|Portable|MTP|Переносн|Мобильн|Телеф|Портатив') {
+            Add-Candidate $it
         }
     }
 }
-if (-not $devItem) {
+if ($candidates.Count -eq 0) {
     Emit-Event "MTP_NOT_FOUND"
     exit 2
 }
 
-$devFolder = Open-ShellFolder $devItem
-if (-not $devFolder) {
-    Emit-Event "MTP_EMPTY"
-    exit 3
-}
-
 $storages = @()
-try { $storages = @($devFolder.Items()) } catch { $storages = @() }
+for ($try = 0; $try -lt 4 -and $storages.Count -eq 0; $try++) {
+    foreach ($cand in $candidates) {
+        $df = Open-ShellFolder $cand
+        if ($df) {
+            try {
+                $stList = @($df.Items())
+                if ($stList.Count -gt 0) {
+                    $storages = $stList
+                    break
+                }
+            } catch {}
+        }
+    }
+    if ($storages.Count -eq 0 -and $try -lt 3) {
+        Start-Sleep -Milliseconds 350
+    }
+}
 if ($storages.Count -eq 0) {
     Emit-Event "MTP_EMPTY"
     exit 3
@@ -3877,6 +4002,9 @@ Emit-Event ("MTP_DONE|" + $script:dirsDone + "|" + $script:seenFiles + "|" + $sc
         got_empty = False
         got_not_found = False
         files_processed = 0
+        popup_stop = threading.Event()
+        popup_thread = threading.Thread(target=_dismiss_win_mtp_error_popups, args=(popup_stop,), daemon=True)
+        popup_thread.start()
         try:
             with open(cfg_file, "w", encoding="utf-8") as cf:
                 json.dump(cfg_payload, cf, ensure_ascii=False)
@@ -3997,6 +4125,7 @@ Emit-Event ("MTP_DONE|" + $script:dirsDone + "|" + $script:seenFiles + "|" + $sc
         except Exception as exc:
             self.root.after(0, messagebox.showerror, "Ошибка чтения телефона MTP", str(exc))
         finally:
+            popup_stop.set()
             if proc:
                 if proc.poll() is None:
                     try:
