@@ -101,6 +101,174 @@ def run_hidden_subprocess(cmd, timeout=6):
     return subprocess.run(cmd, **kwargs)
 
 
+class _WinHandleProc:
+    """Thin wrapper around a Win32 process HANDLE returned by CreateProcessWithTokenW."""
+
+    def __init__(self, h_proc):
+        self._h = h_proc
+        self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        self._k32.WaitForSingleObject.restype = ctypes.c_uint32
+        self._k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        self._k32.TerminateProcess.restype = ctypes.c_int
+        self._k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        self._k32.CloseHandle.restype = ctypes.c_int
+
+    def poll(self):
+        if not self._h:
+            return 0
+        res = self._k32.WaitForSingleObject(self._h, 0)
+        return None if res == 0x00000102 else 0  # WAIT_TIMEOUT = 258
+
+    def terminate(self):
+        if self._h:
+            try:
+                self._k32.TerminateProcess(self._h, 1)
+            except Exception:
+                pass
+
+    def close(self):
+        if self._h:
+            try:
+                self._k32.CloseHandle(self._h)
+            except Exception:
+                pass
+            self._h = None
+
+
+def spawn_windows_mtp_powershell(ps_file: str, cfg_file: str):
+    """
+    Spawn hidden STA PowerShell for Windows MTP access.
+    CRITICAL on Windows 11: when VerniFile is launched as Administrator (High IL),
+    Shell.Application MTP CopyHere fails silently across the elevation boundary.
+    Duplicating explorer.exe's Medium-IL token via CreateProcessWithTokenW runs the
+    MTP helper at the exact same Medium Integrity Level as Windows Explorer!
+    Falls back seamlessly to normal subprocess.Popen if not elevated or if unavailable.
+    """
+    cmd_args = [
+        "powershell.exe", "-STA", "-NoProfile", "-ExecutionPolicy", "Bypass",
+        "-WindowStyle", "Hidden", "-File", ps_file, "-ConfigFile", cfg_file,
+    ]
+    is_admin = False
+    try:
+        is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        is_admin = False
+
+    if is_admin:
+        try:
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+            user32.GetShellWindow.argtypes = []
+            user32.GetShellWindow.restype = wintypes.HWND
+            user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+            advapi32.OpenProcessToken.restype = wintypes.BOOL
+            advapi32.DuplicateTokenEx.argtypes = [
+                wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.POINTER(wintypes.HANDLE),
+            ]
+            advapi32.DuplicateTokenEx.restype = wintypes.BOOL
+
+            class STARTUPINFOW(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("lpReserved", wintypes.LPWSTR),
+                    ("lpDesktop", wintypes.LPWSTR),
+                    ("lpTitle", wintypes.LPWSTR),
+                    ("dwX", wintypes.DWORD),
+                    ("dwY", wintypes.DWORD),
+                    ("dwXSize", wintypes.DWORD),
+                    ("dwYSize", wintypes.DWORD),
+                    ("dwXCountChars", wintypes.DWORD),
+                    ("dwYCountChars", wintypes.DWORD),
+                    ("dwFillAttribute", wintypes.DWORD),
+                    ("dwFlags", wintypes.DWORD),
+                    ("wShowWindow", wintypes.WORD),
+                    ("cbReserved2", wintypes.WORD),
+                    ("lpReserved2", ctypes.c_void_p),
+                    ("hStdInput", wintypes.HANDLE),
+                    ("hStdOutput", wintypes.HANDLE),
+                    ("hStdError", wintypes.HANDLE),
+                ]
+
+            class PROCESS_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("hProcess", wintypes.HANDLE),
+                    ("hThread", wintypes.HANDLE),
+                    ("dwProcessId", wintypes.DWORD),
+                    ("dwThreadId", wintypes.DWORD),
+                ]
+
+            advapi32.CreateProcessWithTokenW.argtypes = [
+                wintypes.HANDLE, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPWSTR,
+                wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
+                ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION),
+            ]
+            advapi32.CreateProcessWithTokenW.restype = wintypes.BOOL
+
+            hwnd = user32.GetShellWindow()
+            if hwnd:
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value:
+                    h_proc = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+                    if h_proc:
+                        try:
+                            h_tok = wintypes.HANDLE()
+                            if advapi32.OpenProcessToken(h_proc, 0x0002, ctypes.byref(h_tok)):  # TOKEN_DUPLICATE
+                                try:
+                                    h_dup = wintypes.HANDLE()
+                                    access = 0x0001 | 0x0002 | 0x0008 | 0x0080 | 0x0100
+                                    if advapi32.DuplicateTokenEx(h_tok, access, None, 2, 1, ctypes.byref(h_dup)):
+                                        try:
+                                            si = STARTUPINFOW()
+                                            si.cb = ctypes.sizeof(STARTUPINFOW)
+                                            si.dwFlags = 0x00000001  # STARTF_USESHOWWINDOW
+                                            si.wShowWindow = 0       # SW_HIDE
+                                            pi = PROCESS_INFORMATION()
+                                            cmd_str = subprocess.list2cmdline(cmd_args)
+                                            buf = ctypes.create_unicode_buffer(cmd_str)
+                                            ok = advapi32.CreateProcessWithTokenW(
+                                                h_dup, 0, None, buf, 0x08000000, None, None,
+                                                ctypes.byref(si), ctypes.byref(pi),
+                                            )
+                                            if ok and pi.hProcess:
+                                                if pi.hThread:
+                                                    kernel32.CloseHandle(pi.hThread)
+                                                return _WinHandleProc(pi.hProcess)
+                                        finally:
+                                            kernel32.CloseHandle(h_dup)
+                                finally:
+                                    kernel32.CloseHandle(h_tok)
+                        finally:
+                            kernel32.CloseHandle(h_proc)
+        except Exception:
+            pass
+
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 0
+    return subprocess.Popen(
+        cmd_args,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        startupinfo=si,
+        creationflags=0x08000000,
+    )
+
+
 def format_size(num: int) -> str:
     if num < 1024:
         return f"{num} Б"
@@ -3197,7 +3365,9 @@ class VerniFileV3App:
     def _win_mtp_worker(self, src: dict, out_dir: str, want_cats: set):
         """
         Native Windows MTP phone scanner (Huawei P50, Samsung, Xiaomi, Honor, Pixel, etc.)
-        via hidden PowerShell Shell.Application COM walker — zero drivers, 100% offline.
+        Runs hidden STA PowerShell at Medium Integrity Level (matching Windows Explorer even
+        when VerniFile runs as Administrator!), reads UTF-8 JSON config, handles hidden Windows
+        extensions via localized Item.Type, and streams recovered files + .thumbdata caches live.
         """
         scanned = 0
         seen = set()
@@ -3205,41 +3375,80 @@ class VerniFileV3App:
         mtp_name = src.get("mtp_name") or src.get("label") or "Телефон MTP"
         mtp_path = src.get("mtp_path") or ""
 
-        stage_root = tempfile.mkdtemp(prefix="vernifile_mtp_")
+        os.makedirs(out_dir, exist_ok=True)
+        stage_root = os.path.join(out_dir, f"_vernifile_mtp_{int(time.time())}")
+        os.makedirs(stage_root, exist_ok=True)
         stop_file = os.path.join(stage_root, "_stop.flag")
+        events_file = os.path.join(stage_root, "_events.log")
+        cfg_file = os.path.join(stage_root, "_config.json")
         ps_file = os.path.join(stage_root, "_mtp_scan.ps1")
 
-        # Build allowed extension list for fast MTP-side filtering (plus cache/trash/extensionless files)
+        # Build allowed extensions & localized Windows Explorer Type keywords (works even with "Hide extensions" ON!)
         allowed_exts = set()
+        type_keywords = []
         if "Фото" in want_cats:
             allowed_exts |= IMAGE_EXTS
+            type_keywords.extend(["jpg", "jpeg", "png", "gif", "heic", "heif", "webp", "bmp", "raw", "dng", "nef", "cr2", "рисунок", "изображ", "фото", "image", "picture"])
         if "Видео" in want_cats:
             allowed_exts |= VIDEO_EXTS
+            type_keywords.extend(["mp4", "mov", "m4v", "avi", "mkv", "3gp", "webm", "видео", "фильм", "клип", "video", "movie"])
         if "Документы" in want_cats:
             allowed_exts |= DOC_EXTS
+            type_keywords.extend(["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf", "txt", "документ", "таблиц", "презентац", "document", "text"])
         if "Архивы" in want_cats:
             allowed_exts |= ARCHIVE_EXTS
+            type_keywords.extend(["zip", "rar", "7z", "архив", "сжатая", "archive", "compressed"])
         if "Аудио" in want_cats:
             allowed_exts |= AUDIO_EXTS
-        ext_csv = ",".join(sorted(allowed_exts))
+            type_keywords.extend(["mp3", "wav", "m4a", "flac", "ogg", "аудио", "звук", "музык", "audio", "sound"])
+
+        cfg_payload = {
+            "targetPath": mtp_path,
+            "targetName": mtp_name,
+            "stageRoot": stage_root,
+            "stopFile": stop_file,
+            "eventsFile": events_file,
+            "allowedExts": sorted(allowed_exts),
+            "typeRegex": "|".join(sorted(set(type_keywords))),
+        }
 
         ps_code = r'''
-param(
-    [string]$TargetPath,
-    [string]$TargetName,
-    [string]$StageRoot,
-    [string]$StopFile,
-    [string]$AllowedExtsCsv
-)
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+param([string]$ConfigFile)
 $ErrorActionPreference = 'SilentlyContinue'
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+$cfg = Get-Content -LiteralPath $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
+$TargetPath = [string]$cfg.targetPath
+$TargetName = [string]$cfg.targetName
+$StageRoot  = [string]$cfg.stageRoot
+$StopFile   = [string]$cfg.stopFile
+$EventsFile = [string]$cfg.eventsFile
+$TypeRegex  = [string]$cfg.typeRegex
 
 $allowedExts = @{}
-foreach ($e in ($AllowedExtsCsv -split ',')) {
+foreach ($e in $cfg.allowedExts) {
     if ($e) { $allowedExts[$e.ToLower()] = $true }
 }
 
+function Emit-Event([string]$line) {
+    try {
+        [System.IO.File]::AppendAllText($EventsFile, $line + "`n", $utf8NoBom)
+    } catch {}
+}
+
 $sh = New-Object -ComObject Shell.Application
+
+function Open-ShellFolder($item) {
+    if (-not $item) { return $null }
+    $f = $null
+    try { $f = $item.GetFolder } catch { $f = $null }
+    if ($f) { return $f }
+    try {
+        if ($item.Path) { $f = $sh.Namespace($item.Path) }
+    } catch { $f = $null }
+    return $f
+}
+
 $pc = $sh.Namespace(17)
 $devItem = $null
 foreach ($it in $pc.Items()) {
@@ -3251,35 +3460,41 @@ if (-not $devItem) {
     }
 }
 if (-not $devItem) {
-    Write-Output "MTP_NOT_FOUND"
-    [Console]::Out.Flush()
+    foreach ($it in $pc.Items()) {
+        if (-not $it.IsFileSystem -and $it.Path -and ($it.Path.ToLower() -like '*usb#*' -or $it.Path.ToLower() -like '*wpd*')) {
+            $devItem = $it; break
+        }
+    }
+}
+if (-not $devItem) {
+    Emit-Event "MTP_NOT_FOUND"
     exit 2
 }
 
-$devFolder = $devItem.GetFolder
+$devFolder = Open-ShellFolder $devItem
 if (-not $devFolder) {
-    Write-Output "MTP_EMPTY"
-    [Console]::Out.Flush()
+    Emit-Event "MTP_EMPTY"
     exit 3
 }
 
-$storages = @($devFolder.Items())
+$storages = @()
+try { $storages = @($devFolder.Items()) } catch { $storages = @() }
 if ($storages.Count -eq 0) {
-    Write-Output "MTP_EMPTY"
-    [Console]::Out.Flush()
+    Emit-Event "MTP_EMPTY"
     exit 3
 }
 
 $script:seq = 0
 $script:dirsDone = 0
+$script:seenFiles = 0
+$script:copiedFiles = 0
 $skipDirs = @('obb', 'code_cache', 'shader_cache', 'webview', 'lib', 'oat', 'dex')
 
 function Walk-MtpFolder($folder, [string]$relPath, [int]$depth) {
     if ($depth -gt 12 -or (Test-Path $StopFile)) { return }
     $script:dirsDone++
-    if ($script:dirsDone % 3 -eq 1) {
-        Write-Output ("DIR|" + $relPath)
-        [Console]::Out.Flush()
+    if ($script:dirsDone -eq 1 -or ($script:dirsDone % 2 -eq 0)) {
+        Emit-Event ("DIR|" + $relPath)
     }
     $items = @()
     try { $items = @($folder.Items()) } catch { return }
@@ -3290,43 +3505,74 @@ function Walk-MtpFolder($folder, [string]$relPath, [int]$depth) {
         $low = $name.ToLower()
         if ($it.IsFolder) {
             if ($skipDirs -contains $low) { continue }
-            $subFolder = $null
-            try { $subFolder = $it.GetFolder } catch { $subFolder = $null }
+            $subFolder = Open-ShellFolder $it
             if ($subFolder) {
                 $nextRel = if ($relPath) { "$relPath/$name" } else { $name }
                 Walk-MtpFolder $subFolder $nextRel ($depth + 1)
             }
         } else {
+            $script:seenFiles++
             $ext = [System.IO.Path]::GetExtension($low)
-            $isCache = ($low -like '*thumbdata*') -or ($low -like '.trashed-*') -or ($relPath.ToLower() -match 'thumb|trash|cache|whatsapp|telegram|viber|dcim|pictures|movies|camera|huawei|download|documents')
+            $itype = if ($it.Type) { ([string]$it.Type).ToLower() } else { '' }
+            $isSpecial = ($low -like '*thumbdata*') -or ($low -like '.trashed-*')
+            $inMediaDir = ($relPath.ToLower() -match 'thumb|trash|cache|whatsapp|telegram|viber|dcim|pictures|movies|camera|huawei|download|documents|photo|video|gallery|screenshot|изображ|фото|видео|загрузк|документ|камера')
+
             $want = $false
-            if ($ext -and $allowedExts.ContainsKey($ext)) { $want = $true }
-            elseif ((-not $ext) -and $isCache) { $want = $true }
-            elseif ($low -like '*thumbdata*' -or $low -like '.trashed-*') { $want = $true }
+            if ($isSpecial) { $want = $true }
+            elseif ($ext -and $allowedExts.ContainsKey($ext)) { $want = $true }
+            elseif ($TypeRegex -and $itype -and ($itype -match $TypeRegex)) { $want = $true }
+            elseif ((-not $ext) -and $inMediaDir) { $want = $true }
             if (-not $want) { continue }
 
             $script:seq++
             $slot = Join-Path $StageRoot ("s_" + $script:seq)
             New-Item -ItemType Directory -Path $slot -Force | Out-Null
             $slotNs = $sh.Namespace($slot)
-            if (-not $slotNs) { continue }
-            try {
-                $slotNs.CopyHere($it, 1044)
-            } catch {
+            if (-not $slotNs) {
+                Remove-Item -LiteralPath $slot -Recurse -Force
                 continue
             }
+            try {
+                # Flag 20 = FOF_SILENT (4) | FOF_NOCONFIRMATION (16) — universally supported by Windows 10/11 WPD
+                $slotNs.CopyHere($it, 20)
+            } catch {
+                Remove-Item -LiteralPath $slot -Recurse -Force
+                continue
+            }
+
             $copied = $null
-            for ($w = 0; $w -lt 80; $w++) {
+            $lastLen = -1
+            $stableTicks = 0
+            for ($w = 0; $w -lt 240; $w++) {
+                if (Test-Path $StopFile) { break }
                 $found = @(Get-ChildItem -LiteralPath $slot -File -Force)
                 if ($found.Count -gt 0) {
-                    $copied = $found[0]
+                    $f0 = $found[0]
+                    $curLen = $f0.Length
+                    if ($curLen -gt 0 -and $curLen -eq $lastLen) {
+                        $stableTicks++
+                        if ($stableTicks -ge 1) {
+                            try {
+                                $fs = [System.IO.File]::Open($f0.FullName, 'Open', 'Read', 'None')
+                                $fs.Close()
+                                $copied = $f0
+                                break
+                            } catch {}
+                        }
+                    } else {
+                        $stableTicks = 0
+                    }
+                    $lastLen = $curLen
+                } elseif ($w -gt 40) {
+                    # Nothing appeared after 6 seconds -> skip stuck item
                     break
                 }
-                Start-Sleep -Milliseconds 100
+                Start-Sleep -Milliseconds 150
             }
+
             if ($copied) {
-                Write-Output ("FILE|" + $copied.FullName + "|" + $relPath + "|" + $name + "|" + $slot)
-                [Console]::Out.Flush()
+                $script:copiedFiles++
+                Emit-Event ("FILE|" + $copied.FullName + "|" + $relPath + "|" + $name + "|" + $slot)
             } else {
                 Remove-Item -LiteralPath $slot -Recurse -Force
             }
@@ -3336,14 +3582,12 @@ function Walk-MtpFolder($folder, [string]$relPath, [int]$depth) {
 
 foreach ($st in $storages) {
     if (Test-Path $StopFile) { break }
-    $stFolder = $null
-    try { $stFolder = $st.GetFolder } catch { $stFolder = $null }
+    $stFolder = Open-ShellFolder $st
     if ($stFolder) {
         Walk-MtpFolder $stFolder ([string]$st.Name) 0
     }
 }
-Write-Output "MTP_DONE"
-[Console]::Out.Flush()
+Emit-Event ("MTP_DONE|" + $script:dirsDone + "|" + $script:seenFiles + "|" + $script:copiedFiles)
 '''
 
         proc = None
@@ -3351,44 +3595,22 @@ Write-Output "MTP_DONE"
         got_not_found = False
         files_processed = 0
         try:
+            with open(cfg_file, "w", encoding="utf-8") as cf:
+                json.dump(cfg_payload, cf, ensure_ascii=False)
             with open(ps_file, "w", encoding="utf-8-sig") as pf:
                 pf.write(ps_code)
+            with open(events_file, "w", encoding="utf-8") as ef:
+                ef.write("")
 
             self.root.after(0, self.status_var.set, f"Подключение к телефону {mtp_name} по MTP...")
+            proc = spawn_windows_mtp_powershell(ps_file, cfg_file)
 
-            popen_kwargs = {
-                "stdout": subprocess.PIPE,
-                "stderr": subprocess.PIPE,
-                "text": True,
-                "encoding": "utf-8",
-                "errors": "replace",
-                "bufsize": 1,
-            }
-            if sys.platform.startswith("win"):
-                si = subprocess.STARTUPINFO()
-                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                si.wShowWindow = 0
-                popen_kwargs["startupinfo"] = si
-                popen_kwargs["creationflags"] = 0x08000000
-
-            proc = subprocess.Popen(
-                [
-                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-                    "-File", ps_file,
-                    "-TargetPath", mtp_path,
-                    "-TargetName", mtp_name,
-                    "-StageRoot", stage_root,
-                    "-StopFile", stop_file,
-                    "-AllowedExtsCsv", ext_csv,
-                ],
-                **popen_kwargs,
-            )
-
-            assert proc.stdout is not None
-            for raw_line in proc.stdout:
+            read_pos = 0
+            done_signal = False
+            while not done_signal:
                 if self.stop_flag.is_set():
                     try:
-                        with open(stop_file, "w") as sf:
+                        with open(stop_file, "w", encoding="utf-8") as sf:
                             sf.write("1")
                     except OSError:
                         pass
@@ -3396,49 +3618,81 @@ Write-Output "MTP_DONE"
                 while self.pause_event.is_set() and not self.stop_flag.is_set():
                     time.sleep(0.25)
 
-                line = raw_line.strip()
-                if not line:
-                    continue
-                if line == "MTP_EMPTY":
-                    got_empty = True
-                    break
-                if line == "MTP_NOT_FOUND":
-                    got_not_found = True
-                    break
-                if line == "MTP_DONE":
-                    completed_cleanly = not self.stop_flag.is_set()
-                    break
-                if line.startswith("DIR|"):
-                    rel_dir = line[4:]
-                    self.root.after(
-                        0,
-                        self._update_progress,
-                        min(95.0, 5.0 + (files_processed % 90)),
-                        f"Телефон ({mtp_name}): проверка {rel_dir} · Сохранено: {self.found_count}",
-                    )
-                elif line.startswith("FILE|"):
-                    parts = line.split("|", 4)
-                    if len(parts) >= 5:
-                        staged_path, rel_dir, orig_name, slot_dir = parts[1], parts[2], parts[3], parts[4]
-                        files_processed += 1
-                        if os.path.isfile(staged_path):
-                            scanned += self._process_phone_file(
-                                staged_path, orig_name, out_dir, want_cats, seen, move_file=True
-                            )
-                        shutil.rmtree(slot_dir, ignore_errors=True)
-                        if files_processed % 3 == 0:
-                            self.root.after(
-                                0,
-                                self._update_progress,
-                                min(95.0, 5.0 + (files_processed % 90)),
-                                f"Телефон ({mtp_name}): обработано {files_processed} · Сохранено: {self.found_count} ({format_size(self.recovered_bytes)})",
-                            )
-
-            if proc.poll() is None:
+                new_lines = []
                 try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.terminate()
+                    with open(events_file, "rb") as ef:
+                        ef.seek(read_pos)
+                        raw_chunk = ef.read()
+                        if raw_chunk:
+                            last_nl = raw_chunk.rfind(b"\n")
+                            if last_nl != -1:
+                                read_pos += last_nl + 1
+                                new_lines = raw_chunk[:last_nl].decode("utf-8", errors="replace").splitlines()
+                except OSError:
+                    pass
+
+                for raw_line in new_lines:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    if line == "MTP_EMPTY":
+                        got_empty = True
+                        done_signal = True
+                        break
+                    if line == "MTP_NOT_FOUND":
+                        got_not_found = True
+                        done_signal = True
+                        break
+                    if line.startswith("MTP_DONE"):
+                        completed_cleanly = not self.stop_flag.is_set()
+                        done_signal = True
+                        break
+                    if line.startswith("DIR|"):
+                        rel_dir = line[4:]
+                        self.root.after(
+                            0,
+                            self._update_progress,
+                            min(95.0, 5.0 + (files_processed % 90)),
+                            f"Телефон ({mtp_name}): папка {rel_dir} · Сохранено: {self.found_count}",
+                        )
+                    elif line.startswith("FILE|"):
+                        parts = line.split("|", 4)
+                        if len(parts) >= 5:
+                            staged_path, rel_dir, orig_name, slot_dir = parts[1], parts[2], parts[3], parts[4]
+                            files_processed += 1
+                            if os.path.isfile(staged_path):
+                                scanned += self._process_phone_file(
+                                    staged_path, orig_name, out_dir, want_cats, seen, move_file=True
+                                )
+                            shutil.rmtree(slot_dir, ignore_errors=True)
+                            if files_processed == 1 or files_processed % 3 == 0:
+                                self.root.after(
+                                    0,
+                                    self._update_progress,
+                                    min(95.0, 5.0 + (files_processed % 90)),
+                                    f"Телефон ({mtp_name}): обработано {files_processed} · Сохранено: {self.found_count} ({format_size(self.recovered_bytes)})",
+                                )
+
+                if done_signal:
+                    break
+                if not new_lines:
+                    if proc.poll() is not None:
+                        # Process exited — do one final flush read
+                        time.sleep(0.2)
+                        try:
+                            with open(events_file, "rb") as ef:
+                                ef.seek(read_pos)
+                                tail = ef.read().decode("utf-8", errors="replace").strip()
+                            if "MTP_EMPTY" in tail:
+                                got_empty = True
+                            elif "MTP_NOT_FOUND" in tail:
+                                got_not_found = True
+                            elif "MTP_DONE" in tail:
+                                completed_cleanly = not self.stop_flag.is_set()
+                        except OSError:
+                            pass
+                        break
+                    time.sleep(0.08)
 
             if got_empty:
                 self.root.after(
@@ -3460,11 +3714,14 @@ Write-Output "MTP_DONE"
         except Exception as exc:
             self.root.after(0, messagebox.showerror, "Ошибка чтения телефона MTP", str(exc))
         finally:
-            if proc and proc.poll() is None:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
+            if proc:
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                if hasattr(proc, "close"):
+                    proc.close()
             shutil.rmtree(stage_root, ignore_errors=True)
             self._write_report(out_dir, f"Телефон MTP: {mtp_name}", scanned, completed_cleanly)
             self.root.after(0, self._finish_scan, scanned, completed_cleanly)
