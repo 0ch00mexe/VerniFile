@@ -36,6 +36,7 @@ import hashlib
 import zipfile
 import sqlite3
 import datetime
+import tempfile
 import threading
 import subprocess
 import tkinter as tk
@@ -87,6 +88,8 @@ def run_hidden_subprocess(cmd, timeout=6):
     kwargs = {
         "capture_output": True,
         "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
         "timeout": timeout,
     }
     if sys.platform.startswith("win"):
@@ -154,6 +157,75 @@ def find_default_iphone_backup_dirs():
             except OSError:
                 pass
     return found
+
+
+def find_huawei_hisuite_backup_dirs():
+    """Detect local offline Huawei HiSuite backups (Windows/macOS)."""
+    found = []
+    home = os.path.expanduser("~")
+    candidates = [
+        os.path.join(home, "Documents", "Hisuite", "backup"),
+        os.path.join(home, "Documents", "HiSuite", "backup"),
+        os.path.join(home, "OneDrive", "Documents", "Hisuite", "backup"),
+        os.path.join(home, "OneDrive", "Документы", "Hisuite", "backup"),
+    ]
+    seen_paths = set()
+    for base in candidates:
+        if os.path.isdir(base):
+            try:
+                for sub in os.listdir(base):
+                    full = os.path.join(base, sub)
+                    if os.path.isdir(full) and full not in seen_paths:
+                        seen_paths.add(full)
+                        found.append(full)
+            except OSError:
+                pass
+    return found
+
+
+def find_windows_mtp_devices():
+    """
+    Detect connected Android/Huawei/HarmonyOS/iPhone MTP portable devices on Windows
+    via built-in Shell.Application Namespace(17) — zero drivers, 100% offline.
+    """
+    if not sys.platform.startswith("win"):
+        return []
+    ps_script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "$sh = New-Object -ComObject Shell.Application; "
+        "$pc = $sh.Namespace(17); "
+        "$out = @(); "
+        "foreach ($it in $pc.Items()) { "
+        "  if (-not $it.IsFileSystem -and $it.Path) { "
+        "    $p = $it.Path.ToLower(); "
+        "    $t = if ($it.Type) { $it.Type } else { '' }; "
+        "    if ($p -like '*usb#*' -or $p -like '*wpdbusenum*' -or $p -like '*wpd*' -or "
+        "        $t -match 'Mobile|Phone|Portable|MTP|Переносн|Мобильн|Телеф|Портатив') { "
+        "      $out += [PSCustomObject]@{ Name = $it.Name; Path = $it.Path; Type = $t }; "
+        "    } "
+        "  } "
+        "}; "
+        "if ($out.Count -gt 0) { $out | ConvertTo-Json -Compress }"
+    )
+    try:
+        res = run_hidden_subprocess(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
+            timeout=6,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            raw = json.loads(res.stdout.strip())
+            if isinstance(raw, dict):
+                raw = [raw]
+            devices = []
+            for d in raw:
+                name = (d.get("Name") or "Телефон MTP").strip()
+                path = (d.get("Path") or "").strip()
+                if path:
+                    devices.append({"name": name, "path": path, "type": (d.get("Type") or "").strip()})
+            return devices
+    except Exception:
+        pass
+    return []
 
 
 def find_linux_mtp_phone_dirs():
@@ -277,6 +349,21 @@ def list_all_sources():
         except Exception:
             pass
 
+        # 3. Native Windows MTP / WPD portable phones (Huawei P50, Samsung, Xiaomi, Pixel, etc.)
+        for mtp in find_windows_mtp_devices():
+            phone_items.append({
+                "kind": "win_mtp",
+                "label": f"[Телефон Android / MTP] {mtp['name']}",
+                "device": f"win_mtp::{mtp['path']}",
+                "mtp_name": mtp["name"],
+                "mtp_path": mtp["path"],
+                "mount": "",
+                "size": 0,
+                "fs": "MTP",
+                "is_usb": True,
+                "is_ssd": False,
+            })
+
     elif sys.platform == "darwin":
         try:
             res = run_hidden_subprocess(["diskutil", "list"], timeout=6)
@@ -381,7 +468,7 @@ def list_all_sources():
                 "is_ssd": False,
             })
 
-    # Local offline iPhone backups appear right in the unified list
+    # Local offline iPhone & Huawei HiSuite backups appear right in the unified list
     for bdir in find_default_iphone_backup_dirs():
         phone_items.append({
             "kind": "phone",
@@ -390,6 +477,18 @@ def list_all_sources():
             "mount": bdir,
             "size": 0,
             "fs": "IOS_BACKUP",
+            "is_usb": False,
+            "is_ssd": False,
+        })
+
+    for hdir in find_huawei_hisuite_backup_dirs():
+        phone_items.append({
+            "kind": "phone",
+            "label": f"[Huawei HiSuite · Копия] {os.path.basename(hdir)[:24]}",
+            "device": hdir,
+            "mount": hdir,
+            "size": 0,
+            "fs": "HISUITE_BACKUP",
             "is_usb": False,
             "is_ssd": False,
         })
@@ -2498,7 +2597,11 @@ class VerniFileV3App:
         self._refresh_metrics_label()
         self.status_var.set("Подключение к носителю и запуск восстановления...")
 
-        if src["kind"] == "phone":
+        if src["kind"] == "win_mtp":
+            threading.Thread(
+                target=self._win_mtp_worker, args=(src, abs_out, want_cats), daemon=True
+            ).start()
+        elif src["kind"] == "phone":
             threading.Thread(
                 target=self._phone_worker, args=(src["device"], abs_out, want_cats), daemon=True
             ).start()
@@ -2967,6 +3070,405 @@ class VerniFileV3App:
         self._write_report(out_dir, src["label"], cur_offset, completed_cleanly)
         self.root.after(0, self._finish_scan, cur_offset, completed_cleanly)
 
+    def _extract_thumbdata_jpegs(self, thumb_path: str, out_dir: str, seen: set) -> int:
+        """
+        Carve embedded JPEG previews out of Android/Huawei .thumbdata3 / .thumbdata4 cache files.
+        Often recovers hundreds of deleted photos even after they were removed from Gallery!
+        """
+        saved = 0
+        chunk_sz = 8 * 1024 * 1024
+        try:
+            with open(thumb_path, "rb") as tf:
+                overlap = b""
+                while not self.stop_flag.is_set():
+                    while self.pause_event.is_set() and not self.stop_flag.is_set():
+                        time.sleep(0.25)
+                    raw = tf.read(chunk_sz)
+                    if not raw:
+                        break
+                    buf = overlap + raw
+                    pos = 0
+                    n = len(buf)
+                    while pos < n - 512 and not self.stop_flag.is_set():
+                        idx = buf.find(b"\xff\xd8\xff", pos)
+                        if idx == -1:
+                            break
+                        res = _parse_strict_jpeg_buffer(buf, idx, min_bytes=2048, min_dim=48)
+                        if res and res != "NEED_MORE":
+                            end_len, payload, _ = res
+                            fp = hashlib.md5(payload).hexdigest()
+                            if fp not in seen:
+                                if not self._check_dest_free_space(out_dir, len(payload)):
+                                    self.stop_flag.set()
+                                    break
+                                dest = self._make_sorted_path(out_dir, "Фото", "Кэш_телефона", "jpg")
+                                with open(dest, "wb") as wf:
+                                    wf.write(payload)
+                                seen.add(fp)
+                                self._record_found(out_dir, dest, "JPG (Кэш)", len(payload), "Фото")
+                                saved += 1
+                            pos = idx + max(4, end_len)
+                        else:
+                            pos = idx + 3
+                    overlap = buf[-512 * 1024 :] if len(buf) > 512 * 1024 else b""
+        except OSError:
+            pass
+        return saved
+
+    def _process_phone_file(self, fpath: str, orig_name: str, out_dir: str, want_cats: set, seen: set, move_file: bool = False) -> int:
+        """Classify, deduplicate, and save a single file from a phone, MTP staging slot, or backup."""
+        try:
+            fsize = os.path.getsize(fpath)
+        except OSError:
+            return 0
+        if fsize < 2048:
+            return 0
+
+        fname = orig_name or os.path.basename(fpath)
+        low_name = fname.lower()
+
+        # Android / Huawei .thumbdata cache files hold embedded JPEGs of deleted photos!
+        if ".thumbdata" in low_name or low_name.startswith("thumbdata"):
+            if "Фото" in want_cats:
+                self._extract_thumbdata_jpegs(fpath, out_dir, seen)
+            return fsize
+
+        ext = os.path.splitext(fname)[1].lower()
+        if not ext:
+            ext = os.path.splitext(os.path.basename(fpath))[1].lower()
+        cat, uses_date = classify_extension_v3(ext)
+
+        # Inspect magic bytes for hidden/extensionless cache files (WhatsApp, Telegram, Gallery caches)
+        if not cat:
+            try:
+                with open(fpath, "rb") as hf:
+                    head = hf.read(16)
+                if head.startswith(b"\xff\xd8\xff"):
+                    ext, cat, uses_date = ".jpg", "Фото", True
+                elif head.startswith(b"\x89PNG\r\n\x1a\n"):
+                    ext, cat, uses_date = ".png", "Фото", True
+                elif len(head) >= 12 and head[0:4] == b"RIFF" and head[8:12] == b"WEBP":
+                    ext, cat, uses_date = ".webp", "Фото", True
+                elif len(head) >= 12 and head[4:8] == b"ftyp":
+                    brand = head[8:12]
+                    if brand in HEIC_BRANDS:
+                        ext, cat, uses_date = ".heic", "Фото", True
+                    else:
+                        ext, cat, uses_date = ".mp4", "Видео", True
+                elif head.startswith(b"%PDF-"):
+                    ext, cat, uses_date = ".pdf", "Документы", False
+            except OSError:
+                return fsize
+
+        if not cat or cat not in want_cats:
+            return fsize
+        if fsize < 4096 and not low_name.startswith(".trashed-"):
+            return fsize
+
+        try:
+            with open(fpath, "rb") as tf:
+                sample = tf.read(65536)
+            fp = hashlib.md5(sample + str(fsize).encode()).hexdigest()
+            if fp in seen:
+                return fsize
+            seen.add(fp)
+        except OSError:
+            return fsize
+
+        if not self._check_dest_free_space(out_dir, fsize):
+            self.stop_flag.set()
+            return fsize
+
+        sub = get_file_date_folder(fpath) if uses_date else ""
+        if low_name.startswith(".trashed-"):
+            sub = "Корзина_телефона"
+        clean_name = re.sub(r"^\.trashed-\d+-", "", fname)
+        dest = self._make_sorted_path(out_dir, cat, sub, ext.lstrip("."), clean_name)
+        try:
+            if move_file:
+                shutil.move(fpath, dest)
+            else:
+                shutil.copy2(fpath, dest)
+        except OSError:
+            return fsize
+        self._record_found(out_dir, dest, ext.lstrip(".").upper(), fsize, cat)
+        return fsize
+
+    def _win_mtp_worker(self, src: dict, out_dir: str, want_cats: set):
+        """
+        Native Windows MTP phone scanner (Huawei P50, Samsung, Xiaomi, Honor, Pixel, etc.)
+        via hidden PowerShell Shell.Application COM walker — zero drivers, 100% offline.
+        """
+        scanned = 0
+        seen = set()
+        completed_cleanly = False
+        mtp_name = src.get("mtp_name") or src.get("label") or "Телефон MTP"
+        mtp_path = src.get("mtp_path") or ""
+
+        stage_root = tempfile.mkdtemp(prefix="vernifile_mtp_")
+        stop_file = os.path.join(stage_root, "_stop.flag")
+        ps_file = os.path.join(stage_root, "_mtp_scan.ps1")
+
+        # Build allowed extension list for fast MTP-side filtering (plus cache/trash/extensionless files)
+        allowed_exts = set()
+        if "Фото" in want_cats:
+            allowed_exts |= IMAGE_EXTS
+        if "Видео" in want_cats:
+            allowed_exts |= VIDEO_EXTS
+        if "Документы" in want_cats:
+            allowed_exts |= DOC_EXTS
+        if "Архивы" in want_cats:
+            allowed_exts |= ARCHIVE_EXTS
+        if "Аудио" in want_cats:
+            allowed_exts |= AUDIO_EXTS
+        ext_csv = ",".join(sorted(allowed_exts))
+
+        ps_code = r'''
+param(
+    [string]$TargetPath,
+    [string]$TargetName,
+    [string]$StageRoot,
+    [string]$StopFile,
+    [string]$AllowedExtsCsv
+)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+
+$allowedExts = @{}
+foreach ($e in ($AllowedExtsCsv -split ',')) {
+    if ($e) { $allowedExts[$e.ToLower()] = $true }
+}
+
+$sh = New-Object -ComObject Shell.Application
+$pc = $sh.Namespace(17)
+$devItem = $null
+foreach ($it in $pc.Items()) {
+    if ($it.Path -eq $TargetPath) { $devItem = $it; break }
+}
+if (-not $devItem) {
+    foreach ($it in $pc.Items()) {
+        if (-not $it.IsFileSystem -and $it.Name -eq $TargetName) { $devItem = $it; break }
+    }
+}
+if (-not $devItem) {
+    Write-Output "MTP_NOT_FOUND"
+    [Console]::Out.Flush()
+    exit 2
+}
+
+$devFolder = $devItem.GetFolder
+if (-not $devFolder) {
+    Write-Output "MTP_EMPTY"
+    [Console]::Out.Flush()
+    exit 3
+}
+
+$storages = @($devFolder.Items())
+if ($storages.Count -eq 0) {
+    Write-Output "MTP_EMPTY"
+    [Console]::Out.Flush()
+    exit 3
+}
+
+$script:seq = 0
+$script:dirsDone = 0
+$skipDirs = @('obb', 'code_cache', 'shader_cache', 'webview', 'lib', 'oat', 'dex')
+
+function Walk-MtpFolder($folder, [string]$relPath, [int]$depth) {
+    if ($depth -gt 12 -or (Test-Path $StopFile)) { return }
+    $script:dirsDone++
+    if ($script:dirsDone % 3 -eq 1) {
+        Write-Output ("DIR|" + $relPath)
+        [Console]::Out.Flush()
+    }
+    $items = @()
+    try { $items = @($folder.Items()) } catch { return }
+    foreach ($it in $items) {
+        if (Test-Path $StopFile) { return }
+        $name = [string]$it.Name
+        if (-not $name) { continue }
+        $low = $name.ToLower()
+        if ($it.IsFolder) {
+            if ($skipDirs -contains $low) { continue }
+            $subFolder = $null
+            try { $subFolder = $it.GetFolder } catch { $subFolder = $null }
+            if ($subFolder) {
+                $nextRel = if ($relPath) { "$relPath/$name" } else { $name }
+                Walk-MtpFolder $subFolder $nextRel ($depth + 1)
+            }
+        } else {
+            $ext = [System.IO.Path]::GetExtension($low)
+            $isCache = ($low -like '*thumbdata*') -or ($low -like '.trashed-*') -or ($relPath.ToLower() -match 'thumb|trash|cache|whatsapp|telegram|viber|dcim|pictures|movies|camera|huawei|download|documents')
+            $want = $false
+            if ($ext -and $allowedExts.ContainsKey($ext)) { $want = $true }
+            elseif ((-not $ext) -and $isCache) { $want = $true }
+            elseif ($low -like '*thumbdata*' -or $low -like '.trashed-*') { $want = $true }
+            if (-not $want) { continue }
+
+            $script:seq++
+            $slot = Join-Path $StageRoot ("s_" + $script:seq)
+            New-Item -ItemType Directory -Path $slot -Force | Out-Null
+            $slotNs = $sh.Namespace($slot)
+            if (-not $slotNs) { continue }
+            try {
+                $slotNs.CopyHere($it, 1044)
+            } catch {
+                continue
+            }
+            $copied = $null
+            for ($w = 0; $w -lt 80; $w++) {
+                $found = @(Get-ChildItem -LiteralPath $slot -File -Force)
+                if ($found.Count -gt 0) {
+                    $copied = $found[0]
+                    break
+                }
+                Start-Sleep -Milliseconds 100
+            }
+            if ($copied) {
+                Write-Output ("FILE|" + $copied.FullName + "|" + $relPath + "|" + $name + "|" + $slot)
+                [Console]::Out.Flush()
+            } else {
+                Remove-Item -LiteralPath $slot -Recurse -Force
+            }
+        }
+    }
+}
+
+foreach ($st in $storages) {
+    if (Test-Path $StopFile) { break }
+    $stFolder = $null
+    try { $stFolder = $st.GetFolder } catch { $stFolder = $null }
+    if ($stFolder) {
+        Walk-MtpFolder $stFolder ([string]$st.Name) 0
+    }
+}
+Write-Output "MTP_DONE"
+[Console]::Out.Flush()
+'''
+
+        proc = None
+        got_empty = False
+        got_not_found = False
+        files_processed = 0
+        try:
+            with open(ps_file, "w", encoding="utf-8-sig") as pf:
+                pf.write(ps_code)
+
+            self.root.after(0, self.status_var.set, f"Подключение к телефону {mtp_name} по MTP...")
+
+            popen_kwargs = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "bufsize": 1,
+            }
+            if sys.platform.startswith("win"):
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = 0
+                popen_kwargs["startupinfo"] = si
+                popen_kwargs["creationflags"] = 0x08000000
+
+            proc = subprocess.Popen(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+                    "-File", ps_file,
+                    "-TargetPath", mtp_path,
+                    "-TargetName", mtp_name,
+                    "-StageRoot", stage_root,
+                    "-StopFile", stop_file,
+                    "-AllowedExtsCsv", ext_csv,
+                ],
+                **popen_kwargs,
+            )
+
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                if self.stop_flag.is_set():
+                    try:
+                        with open(stop_file, "w") as sf:
+                            sf.write("1")
+                    except OSError:
+                        pass
+                    break
+                while self.pause_event.is_set() and not self.stop_flag.is_set():
+                    time.sleep(0.25)
+
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line == "MTP_EMPTY":
+                    got_empty = True
+                    break
+                if line == "MTP_NOT_FOUND":
+                    got_not_found = True
+                    break
+                if line == "MTP_DONE":
+                    completed_cleanly = not self.stop_flag.is_set()
+                    break
+                if line.startswith("DIR|"):
+                    rel_dir = line[4:]
+                    self.root.after(
+                        0,
+                        self._update_progress,
+                        min(95.0, 5.0 + (files_processed % 90)),
+                        f"Телефон ({mtp_name}): проверка {rel_dir} · Сохранено: {self.found_count}",
+                    )
+                elif line.startswith("FILE|"):
+                    parts = line.split("|", 4)
+                    if len(parts) >= 5:
+                        staged_path, rel_dir, orig_name, slot_dir = parts[1], parts[2], parts[3], parts[4]
+                        files_processed += 1
+                        if os.path.isfile(staged_path):
+                            scanned += self._process_phone_file(
+                                staged_path, orig_name, out_dir, want_cats, seen, move_file=True
+                            )
+                        shutil.rmtree(slot_dir, ignore_errors=True)
+                        if files_processed % 3 == 0:
+                            self.root.after(
+                                0,
+                                self._update_progress,
+                                min(95.0, 5.0 + (files_processed % 90)),
+                                f"Телефон ({mtp_name}): обработано {files_processed} · Сохранено: {self.found_count} ({format_size(self.recovered_bytes)})",
+                            )
+
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+
+            if got_empty:
+                self.root.after(
+                    0,
+                    messagebox.showwarning,
+                    "Память телефона закрыта",
+                    f"Телефон «{mtp_name}» подключён, но не открыл доступ к памяти.\n\n"
+                    "1. Разблокируйте экран телефона.\n"
+                    "2. В шторке USB выберите «Передача файлов» (MTP).\n"
+                    "3. Нажмите «Начать восстановление» ещё раз.",
+                )
+            elif got_not_found:
+                self.root.after(
+                    0,
+                    messagebox.showwarning,
+                    "Телефон не найден",
+                    f"Телефон «{mtp_name}» отключился. Проверьте кабель, нажмите «Обновить» и повторите.",
+                )
+        except Exception as exc:
+            self.root.after(0, messagebox.showerror, "Ошибка чтения телефона MTP", str(exc))
+        finally:
+            if proc and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            shutil.rmtree(stage_root, ignore_errors=True)
+            self._write_report(out_dir, f"Телефон MTP: {mtp_name}", scanned, completed_cleanly)
+            self.root.after(0, self._finish_scan, scanned, completed_cleanly)
+
     def _phone_worker(self, phone_dir: str, out_dir: str, want_cats: set):
         scanned = 0
         seen = set()
@@ -3012,49 +3514,9 @@ class VerniFileV3App:
                         break
                     while self.pause_event.is_set() and not self.stop_flag.is_set():
                         time.sleep(0.25)
-                    try:
-                        fsize = os.path.getsize(fpath)
-                    except OSError:
-                        continue
-                    if fsize < 4096:
-                        continue
-                    scanned += fsize
-                    fname = os.path.basename(fpath)
-                    ext = os.path.splitext(fname)[1].lower()
-                    cat, uses_date = classify_extension_v3(ext)
-                    if not cat:
-                        try:
-                            with open(fpath, "rb") as hf:
-                                head = hf.read(16)
-                            if head.startswith(b"\xff\xd8\xff"):
-                                ext, cat, uses_date = ".jpg", "Фото", True
-                            elif head.startswith(b"\x89PNG\r\n\x1a\n"):
-                                ext, cat, uses_date = ".png", "Фото", True
-                            elif len(head) >= 12 and head[4:8] == b"ftyp":
-                                ext, cat, uses_date = ".mp4", "Видео", True
-                        except OSError:
-                            continue
-                    if not cat or cat not in want_cats:
-                        continue
-                    try:
-                        with open(fpath, "rb") as tf:
-                            sample = tf.read(65536)
-                        fp = hashlib.md5(sample + str(fsize).encode()).hexdigest()
-                        if fp in seen:
-                            continue
-                        seen.add(fp)
-                    except OSError:
-                        continue
-                    if not self._check_dest_free_space(out_dir, fsize):
-                        break
-                    sub = get_file_date_folder(fpath) if uses_date else ""
-                    clean_name = re.sub(r"^\.trashed-\d+-", "", fname)
-                    dest = self._make_sorted_path(out_dir, cat, sub, ext.lstrip("."), clean_name)
-                    try:
-                        shutil.copy2(fpath, dest)
-                    except OSError:
-                        continue
-                    self._record_found(out_dir, dest, ext.lstrip(".").upper(), fsize, cat)
+                    scanned += self._process_phone_file(
+                        fpath, os.path.basename(fpath), out_dir, want_cats, seen, move_file=False
+                    )
                     if idx % 5 == 0:
                         self.root.after(0, self._update_progress, (idx + 1) / total * 100.0, f"Телефон: {idx + 1}/{total} · Сохранено: {self.found_count}")
                 completed_cleanly = not self.stop_flag.is_set()
