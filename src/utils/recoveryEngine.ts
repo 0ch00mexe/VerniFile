@@ -126,14 +126,73 @@ function extractMp4YearMonth(buf: Uint8Array): string {
   return 'Без_даты';
 }
 
-function buildFolderPath(category: FileCategory, ext: string, dateFolder: string): string {
+function buildFolderPath(
+  category: FileCategory,
+  ext: string,
+  dateFolder: string,
+  fileName = '',
+  relPath = ''
+): string {
+  const pathLow = relPath.replace(/\\/g, '/').toLowerCase();
+  const nameLow = fileName.toLowerCase();
+  const extLow = ext.toLowerCase();
+  const df = dateFolder || 'Без_даты';
+
+  // Messengers (Telegram, WhatsApp, Viber, VK, Instagram)
+  let messenger = '';
+  if (pathLow.includes('org.telegram') || pathLow.includes('telegram') || /^(photo|video|doc)_\d{4}-\d{2}-\d{2}/.test(nameLow)) {
+    messenger = 'Telegram';
+  } else if (pathLow.includes('whatsapp') || /^(img|vid|ptt)-\d{8}-wa\d+/.test(nameLow)) {
+    messenger = 'WhatsApp';
+  } else if (pathLow.includes('viber')) {
+    messenger = 'Viber';
+  } else if (pathLow.includes('vkontakte') || pathLow.includes('/vk/')) {
+    messenger = 'VK';
+  } else if (pathLow.includes('instagram')) {
+    messenger = 'Instagram';
+  }
+
+  if (messenger) {
+    const kind = category === 'images' ? 'Фото' : category === 'videos' ? 'Видео' : 'Файлы';
+    return `Мессенджеры/${messenger}/${kind}/${df}`;
+  }
+
   switch (category) {
-    case 'images':
-      return `Фото/${dateFolder || 'Без_даты'}`;
-    case 'videos':
-      return `Видео/${dateFolder || 'Без_даты'}`;
+    case 'images': {
+      if (
+        pathLow.includes('screenshot') ||
+        pathLow.includes('снимок') ||
+        /^(screenshot|screen[_-]|snimok|снимок|скрин|scr_)/.test(nameLow)
+      ) {
+        return `Скриншоты/${df}`;
+      }
+      if (
+        pathLow.includes('dcim/camera') ||
+        /^(img_\d|pxl_\d|dsc\w?\d|huawei|mvimg_)/.test(nameLow) ||
+        ['heic', 'heif', 'dng', 'cr2', 'nef'].includes(extLow)
+      ) {
+        return `Фото с камеры/${df}`;
+      }
+      if (['png', 'webp', 'gif', 'svg', 'bmp'].includes(extLow)) {
+        return `Картинки/${df}`;
+      }
+      return `Фото с камеры/${df}`;
+    }
+    case 'videos': {
+      if (
+        pathLow.includes('screenrecord') ||
+        pathLow.includes('screenshots') ||
+        /^(svid_|screenrecorder|screen[_-]record|запись)/.test(nameLow)
+      ) {
+        return `Записи экрана/${df}`;
+      }
+      if (pathLow.includes('dcim/camera') || /^(vid_\d|mov_\d|pxl_\d|gopr|dji_)/.test(nameLow)) {
+        return `Видео с камеры/${df}`;
+      }
+      return `Видео и ролики/${df}`;
+    }
     case 'documents':
-      return ext === 'pdf' ? 'Документы/PDF' : 'Документы/Office';
+      return extLow === 'pdf' ? 'Документы/PDF' : 'Документы/Office';
     case 'archives':
       return 'Архивы';
     case 'audio':
@@ -922,7 +981,7 @@ export async function scanMountedDriveFiles(
           name: cleanName,
           extension: ext,
           category: info.category,
-          folderPath: buildFolderPath(info.category, ext, dateFolder),
+          folderPath: buildFolderPath(info.category, ext, dateFolder, cleanName, entry.relativePath),
           dateFolder,
           mimeType: info.mime,
           size: entry.file.size,

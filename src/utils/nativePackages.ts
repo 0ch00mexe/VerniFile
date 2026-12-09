@@ -1,10 +1,11 @@
 import { buildZipBlob } from './zipBuilder';
+import vernifileV4Source from '../../desktop/vernifile_v4.py?raw';
 import vernifileV3Source from '../../desktop/vernifile_v3.py?raw';
 import vernifileV2Source from '../../desktop/vernifile_v2.py?raw';
 import vernifileV1Source from '../../desktop/vernifile_desktop.py?raw';
 
 export type TargetOS = 'windows' | 'macos' | 'linux';
-export type PackageVersion = 'v3' | 'v2' | 'v1';
+export type PackageVersion = 'v4' | 'v3' | 'v2' | 'v1';
 
 export interface OsPackageSpec {
   id: TargetOS;
@@ -21,13 +22,21 @@ export interface OsPackageSpec {
   safetyNote: string;
 }
 
+export const V4_HIGHLIGHTS: string[] = [
+  'Новая тёмная тема с нативной тёмной рамкой окна Windows и живыми счётчиками по каждой категории',
+  'Умная сортировка без свалки в кучу: отдельно «Фото с камеры», «Скриншоты», «Картинки», «Записи экрана», «Видео с камеры», «Видео и ролики» и «Мессенджеры»',
+  'Прямой доступ к кэшу мессенджеров на Android: Android/data/org.telegram.messenger/cache, WhatsApp, Viber, VK и Instagram идут в первую очередь',
+  'Переключатели «Зоны телефона»: можно в один клик запустить поиск только по кэшу Telegram/WhatsApp/VK или по камере и скриншотам',
+  'Железобетонный MTP для телефонов: при выдёргивании кабеля или сне экрана журнал НЕ стирается, программа ждёт переподключения и не качает уже спасённые файлы заново',
+  'Полный гибридный движок для дисков и флешек: NTFS $MFT + потоковое восстановление видео до 64 ГБ, пауза, ETA и защита от переполнения диска',
+];
+
 export const V3_HIGHLIGHTS: string[] = [
   'Гибридный движок: чтение таблицы NTFS ($MFT) возвращает реальные имена, даты и фрагментированные 4K-видео',
   'Потоковое восстановление длинных видео до 64 ГБ (MP4, MOV, M4V, 3GP, AVI, MKV, WebM) без нарезки на кадры',
   'Подключи что угодно: флешки, SD-карты, внешние и внутренние HDD/SSD, Android и локальные копии iPhone',
   'Тихое автоопределение USB без единого мигания чёрного окна терминала на Windows (Win32 API)',
   'Пауза и продолжение, реальная скорость (МБ/с), прогноз времени и защита от переполнения диска сохранения',
-  'Отсев битых файлов, защита от дубликатов, сортировка по папкам и понятный Отчёт_восстановления.txt',
   'Автопродолжение при обрыве провода на любом гигабайте и явная зелёная галочка завершения ✓',
 ];
 
@@ -37,41 +46,42 @@ export const V2_HIGHLIGHTS: string[] = [
   'Сортировка по папкам: Фото/ГГГГ-ММ, Видео/ГГГГ-ММ, Документы, Архивы, Аудио',
   'Без мигания чёрного окна терминала на Windows (скрытый запуск и Win32 API)',
   'Автосохранение прогресса: если кабель диска случайно отошёл, восстановление продолжится с того же места',
-  'Вкладка «Телефон»: восстановление фото и видео с Android и локальных резервных копий iPhone',
-  'Явная зелёная галочка завершения работы и кнопка открытия папки с результатами',
 ];
 
 export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec {
-  const suffix = version === 'v3' ? '_v3' : version === 'v2' ? '_v2' : '';
+  const suffix =
+    version === 'v4' ? '_v4' : version === 'v3' ? '_v3' : version === 'v2' ? '_v2' : '';
 
   if (os === 'windows') {
     return {
       id: 'windows',
       name: 'Windows',
       subtitle:
-        version === 'v3'
+        version === 'v4'
+          ? 'Версия 4.0 · Тёмная тема, умная сортировка (Скрины/Фото/Картинки/TG), кэш Android, WPD MTP и NTFS MFT'
+          : version === 'v3'
           ? 'Версия 3.0 · NTFS MFT, видео до 64 ГБ, SSD/HDD, флешки, телефоны, пауза и ETA'
           : version === 'v2'
           ? 'Версия 2.0 · Без мигания терминала, видео, папки, автопродолжение'
           : 'Версия 1.0 (архив) · Базовая автономная сборка для Windows 10/11',
       arch: 'x86_64 · ARM64',
-      deviceFormat: '[USB / SSD / HDD / Телефон] \\\\.\\D:, \\\\.\\PhysicalDriveN и папки',
+      deviceFormat: '[Телефон MTP / USB / SSD / HDD] \\\\.\\D:, \\\\.\\PhysicalDriveN и WPD',
       quickCommand: `python vernifile${suffix}_windows.py`,
       launcherFile: `Запуск_Windows${suffix}.bat`,
       mainScriptFile: `vernifile${suffix}_windows.py`,
       builderFile: `Собрать_EXE${suffix}.bat`,
       requirements: [
         'Windows 10 или Windows 11 (интернет не нужен)',
-        'Python 3.10+ (или готовый .exe из GitHub Releases / Собрать_EXE.bat)',
+        'Готовый .exe из GitHub Releases или Python 3.10+ (для WPD MTP: comtypes)',
         'Запуск от имени администратора для прямого доступа к флешкам и дискам',
       ],
       steps: [
         'Распакуйте архив на рабочий стол или другой диск (не на тот носитель, который восстанавливаете).',
-        `Подключите флешку, HDD/SSD или телефон и нажмите правой кнопкой по Запуск_Windows${suffix}.bat → «Запуск от имени администратора».`,
-        'Выберите носитель в одном меню, укажите папку на другом диске и нажмите «Начать восстановление».',
+        `Подключите телефон (режим «Передача файлов»), флешку или HDD/SSD и откройте Запуск_Windows${suffix}.bat от имени администратора.`,
+        'Выберите носитель, отметьте нужные зоны (например, кэш Telegram/WhatsApp) и нажмите «Начать восстановление».',
       ],
       safetyNote:
-        'Работает строго оффлайн без сетевых модулей. Если кабель случайно отойдёт, программа сохранит точку остановки и сама продолжит с того же места.',
+        'Работает строго оффлайн без сетевых модулей. При обрыве кабеля прогресс сохраняется, а уже найденные в папке назначения файлы не скачиваются повторно.',
     };
   }
 
@@ -80,7 +90,9 @@ export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec 
       id: 'macos',
       name: 'macOS',
       subtitle:
-        version === 'v3'
+        version === 'v4'
+          ? 'Версия 4.0 · Тёмная тема, умная сортировка медиа, кэш мессенджеров, копии iPhone и видео до 64 ГБ'
+          : version === 'v3'
           ? 'Версия 3.0 · Видео до 64 ГБ, NTFS MFT, флешки/SSD/HDD, копии iPhone и Android'
           : version === 'v2'
           ? 'Версия 2.0 · Видео, папки по дате, iPhone-копии, автопродолжение'
@@ -102,7 +114,7 @@ export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec 
         'Выберите нужный диск или резервную копию iPhone и папку сохранения на Mac.',
       ],
       safetyNote:
-        'Полностью оффлайн, открывает диски строго только для чтения и контролирует свободное место в папке сохранения.',
+        'Полностью оффлайн, открывает диски строго только для чтения и раскладывает скриншоты, фото и видео по разным папкам.',
     };
   }
 
@@ -110,7 +122,9 @@ export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec 
     id: 'linux',
     name: 'Linux',
     subtitle:
-      version === 'v3'
+      version === 'v4'
+        ? 'Версия 4.0 · Тёмная тема, умная сортировка (Фото/Скрины/Картинки/Мессенджеры), NTFS MFT и видео до 64 ГБ'
+        : version === 'v3'
         ? 'Версия 3.0 · NTFS MFT, видео до 64 ГБ, все диски/SSD/флешки, пауза и автопродолжение'
         : version === 'v2'
         ? 'Версия 2.0 · Видео, сортировка по папкам, автопродолжение при обрыве'
@@ -137,6 +151,7 @@ export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec 
 }
 
 export function getMainScriptSource(version: PackageVersion): string {
+  if (version === 'v4') return vernifileV4Source;
   if (version === 'v3') return vernifileV3Source;
   if (version === 'v2') return vernifileV2Source;
   return vernifileV1Source;
@@ -144,7 +159,7 @@ export function getMainScriptSource(version: PackageVersion): string {
 
 export function buildOsPackageZip(
   os: TargetOS,
-  version: PackageVersion = 'v3'
+  version: PackageVersion = 'v4'
 ): { blob: Blob; filename: string } {
   const encoder = new TextEncoder();
   const spec = getOsSpec(os, version);
@@ -177,11 +192,11 @@ if %errorlevel% neq 0 (
     pause
     exit /b 1
 )
-python -m PyInstaller --noconfirm --onefile --windowed --name "VerniFile_${vTag}_Windows" "%~dp0${spec.mainScriptFile}"
+python -m PyInstaller --noconfirm --onefile --windowed --hidden-import mtp --hidden-import mtp.win_access --collect-all comtypes --name "VerniFile_${vTag}_Windows" "%~dp0${spec.mainScriptFile}"
 echo Готово! Файл находится в папке dist\\VerniFile_${vTag}_Windows.exe
 pause
 `;
-    const readme = `ВерниФайл ${vTag} для Windows — Оффлайн-восстановление файлов\r\n========================================================\r\n\r\n1. Работает полностью без интернета.\r\n2. Нажмите правой кнопкой по ${spec.launcherFile} -> Запуск от имени администратора.\r\n3. Выберите флешку, HDD/SSD или телефон и папку для сохранения на другом диске.\r\n4. Найденные файлы автоматически раскладываются по папкам Фото, Видео, Документы, Архивы и Аудио.\r\n`;
+    const readme = `ВерниФайл ${vTag} для Windows — Оффлайн-восстановление файлов\r\n========================================================\r\n\r\n1. Работает полностью без интернета.\r\n2. Нажмите правой кнопкой по ${spec.launcherFile} -> Запуск от имени администратора.\r\n3. Выберите телефон, флешку или HDD/SSD и папку для сохранения на другом диске.\r\n4. Умная сортировка v4.0 раскладывает Фото с камеры, Скриншоты, Картинки, Мессенджеры (Telegram/WhatsApp/VK), Записи экрана и Видео в отдельные папки.\r\n`;
 
     const blob = buildZipBlob([
       { name: spec.mainScriptFile, data: encoder.encode(pythonCode) },
@@ -250,7 +265,7 @@ Icon=drive-harddisk
 Terminal=false
 Categories=System;Utility;
 `;
-  const readme = `ВерниФайл ${vTag} для Linux — Оффлайн-восстановление файлов\n======================================================\n\n1. Сеть полностью отключена.\n2. Подключите флешку или диск и запустите ./${spec.launcherFile} (требуется python3-tk).\n3. Файлы автоматически сортируются по папкам Фото, Видео, Документы, Архивы и Аудио.\n`;
+  const readme = `ВерниФайл ${vTag} для Linux — Оффлайн-восстановление файлов\n======================================================\n\n1. Сеть полностью отключена.\n2. Подключите флешку или диск и запустите ./${spec.launcherFile} (требуется python3-tk).\n3. Файлы автоматически сортируются по умным папкам Фото с камеры, Скриншоты, Картинки, Мессенджеры, Видео и Документы.\n`;
 
   const blob = buildZipBlob([
     { name: spec.mainScriptFile, data: encoder.encode(pythonCode), executable: true },

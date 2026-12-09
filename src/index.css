@@ -10,10 +10,18 @@
   html {
     font-family: var(--font-sans);
     scroll-behavior: smooth;
+    color-scheme: dark;
+    background-color: #0b1120;
+    color: #f1f5f9;
   }
 
   h1, h2, h3, h4 {
     font-family: var(--font-display);
+    letter-spacing: -0.015em;
+  }
+
+  body {
+    letter-spacing: 0.005em;
   }
 }
 

@@ -86,26 +86,26 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-labelledby="preview-modal-title"
     >
       <div
-        className="w-full max-w-3xl bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden flex flex-col max-h-[88vh]"
+        className="w-full max-w-3xl bg-[#111827] border border-slate-800 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between gap-4 px-6 py-4 border-b border-slate-200">
+        <div className="flex items-center justify-between gap-4 px-6 py-4 border-b border-slate-800">
           <div className="min-w-0">
             <h3
               id="preview-modal-title"
-              className="text-base font-semibold text-slate-900 truncate"
+              className="text-base font-semibold text-slate-100 truncate"
             >
               {file.name}
             </h3>
-            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
-              <span className="font-sans text-slate-600">{file.folderPath}/</span>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
+              <span className="font-sans text-slate-300">{file.folderPath}/</span>
               <span aria-hidden="true">·</span>
               <span>{file.extension.toUpperCase()}</span>
               <span aria-hidden="true">·</span>
@@ -113,7 +113,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
               <span aria-hidden="true">·</span>
               <span
                 className={`inline-flex items-center gap-1 font-sans font-medium ${
-                  file.integrity === 'intact' ? 'text-green-700' : 'text-amber-700'
+                  file.integrity === 'intact' ? 'text-emerald-400' : 'text-amber-400'
                 }`}
               >
                 {file.integrity === 'intact' ? (
@@ -134,22 +134,22 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="p-2 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors focus-visible:outline-2 focus-visible:outline-blue-600"
+            className="p-2 text-slate-400 hover:text-slate-100 hover:bg-slate-800 rounded-lg transition-colors focus-visible:outline-2 focus-visible:outline-blue-500"
             aria-label="Закрыть предпросмотр"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="flex items-center justify-between px-6 py-2.5 bg-slate-50 border-b border-slate-200">
-          <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+        <div className="flex items-center justify-between px-6 py-2.5 bg-slate-900/70 border-b border-slate-800">
+          <div className="inline-flex items-center gap-1 p-1 bg-[#0B1120] border border-slate-800 rounded-lg">
             <button
               type="button"
               onClick={() => setViewTab('preview')}
               className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                 viewTab === 'preview'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
+                  ? 'bg-slate-800 text-slate-100'
+                  : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               Предпросмотр
@@ -159,8 +159,8 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
               onClick={() => setViewTab('hex')}
               className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                 viewTab === 'hex'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
+                  ? 'bg-slate-800 text-slate-100'
+                  : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               Байты (Hex)
@@ -170,16 +170,16 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
           <button
             type="button"
             onClick={() => onDownload(file)}
-            className="inline-flex items-center gap-2 px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-600"
+            className="inline-flex items-center gap-2 px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-500"
           >
             <Download className="w-3.5 h-3.5" />
             Сохранить файл
           </button>
         </div>
 
-        <div className="flex-1 overflow-auto p-6 bg-slate-50/50">
+        <div className="flex-1 overflow-auto p-6 bg-[#0B1120]">
           {viewTab === 'hex' ? (
-            <div className="bg-slate-900 text-slate-100 rounded-lg p-4 font-mono text-xs leading-6 overflow-x-auto">
+            <div className="bg-[#070B14] border border-slate-800 text-slate-200 rounded-lg p-4 font-mono text-xs leading-6 overflow-x-auto">
               {hexLines.map((line, idx) => (
                 <div key={idx} className="whitespace-pre">
                   {line}
@@ -192,7 +192,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
               )}
             </div>
           ) : isImage && blobUrl ? (
-            <div className="flex items-center justify-center bg-white border border-slate-200 rounded-lg p-6 min-h-[260px]">
+            <div className="flex items-center justify-center bg-[#111827] border border-slate-800 rounded-lg p-6 min-h-[260px]">
               <img
                 src={blobUrl}
                 alt={file.name}
@@ -201,7 +201,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
               />
             </div>
           ) : isVideo && blobUrl ? (
-            <div className="flex flex-col items-center justify-center bg-slate-950 border border-slate-200 rounded-lg p-4 min-h-[260px]">
+            <div className="flex flex-col items-center justify-center bg-black border border-slate-800 rounded-lg p-4 min-h-[260px]">
               <video
                 src={blobUrl}
                 controls
@@ -209,11 +209,11 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
               />
             </div>
           ) : isText ? (
-            <pre className="bg-white border border-slate-200 rounded-lg p-5 font-mono text-xs text-slate-800 whitespace-pre-wrap leading-relaxed overflow-x-auto">
+            <pre className="bg-[#111827] border border-slate-800 rounded-lg p-5 font-mono text-xs text-slate-200 whitespace-pre-wrap leading-relaxed overflow-x-auto">
               {textPreview}
             </pre>
           ) : isPdf && blobUrl ? (
-            <div className="bg-white border border-slate-200 rounded-lg overflow-hidden h-[420px]">
+            <div className="bg-[#111827] border border-slate-800 rounded-lg overflow-hidden h-[420px]">
               <iframe
                 src={blobUrl}
                 title={file.name}
@@ -221,11 +221,11 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
               />
             </div>
           ) : (
-            <div className="bg-white border border-slate-200 rounded-lg p-8 text-center">
-              <p className="text-sm font-medium text-slate-900">
+            <div className="bg-[#111827] border border-slate-800 rounded-lg p-8 text-center">
+              <p className="text-sm font-medium text-slate-100">
                 Предпросмотр для формата .{file.extension} не поддерживается в браузере
               </p>
-              <p className="text-xs text-slate-500 mt-1.5">
+              <p className="text-xs text-slate-400 mt-1.5">
                 Вы можете проверить заголовок во вкладке «Байты (Hex)» или сразу сохранить файл на диск.
               </p>
             </div>
