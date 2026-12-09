@@ -399,6 +399,37 @@ def _load_win_wpd_module():
         return None
 
 
+def _phone_dir_priority(name: str) -> tuple:
+    low = (name or "").strip().lower()
+    high_prio = (
+        "dcim", "camera", "pictures", "movies", "video", "videos",
+        "download", "downloads", "documents", "huawei", "whatsapp",
+        "telegram", "viber", "vk", "screenshots", ".thumbnails",
+        "thumbnails", ".trash", "trash", "recycle", "music", "recordings",
+    )
+    if low in high_prio or any(k in low for k in ("dcim", "photo", "foto", "camera", "picture", "thumb", "trash", "whatsapp", "telegram", "download", "видео", "фото", "камера", "изображ", "загрузк", "документ")):
+        return (0, low)
+    if low == "android" or low.startswith("android/"):
+        return (2, low)
+    return (1, low)
+
+
+def _stage_total_bytes(stage_root: str) -> int:
+    total = 0
+    try:
+        for root_p, _, fnames in os.walk(stage_root):
+            for fn in fnames:
+                if fn.startswith("_"):
+                    continue
+                try:
+                    total += os.path.getsize(os.path.join(root_p, fn))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
 def _dismiss_win_mtp_error_popups(stop_evt: threading.Event):
     """
     Silently closes Windows Explorer's modal MTP copy-error dialog
@@ -419,14 +450,19 @@ def _dismiss_win_mtp_error_popups(stop_evt: threading.Event):
             "Ошибка при копировании файла или папки",
             "Error Copying File or Folder",
             "Ошибка копирования файла или папки",
+            "Прерванное действие",
+            "Interrupted Action",
         )
         WM_CLOSE = 0x0010
+        WM_COMMAND = 0x0111
         while not stop_evt.is_set():
             for title in titles:
                 try:
                     hwnd = user32.FindWindowW("#32770", title)
                     if hwnd:
+                        user32.PostMessageW(hwnd, WM_COMMAND, 2, 0)  # IDCANCEL
                         user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+                        user32.PostMessageW(hwnd, WM_COMMAND, 1, 0)  # IDOK
                 except Exception:
                     pass
             stop_evt.wait(0.08)
@@ -3480,7 +3516,7 @@ class VerniFileV3App:
         self._record_found(out_dir, dest, ext.lstrip(".").upper(), fsize, cat)
         return fsize
 
-    def _run_win_wpd_mtp(self, src: dict, out_dir: str, stage_root: str, want_cats: set, seen: set):
+    def _run_win_wpd_mtp(self, src: dict, out_dir: str, stage_root: str, want_cats: set, seen: set, watchdog: dict = None):
         """
         Direct Windows WPD (PortableDeviceApi.dll) phone reader via mtp.win_access + comtypes.
         Bypasses Windows Explorer CopyHere completely: ZERO 'Присоединенное к системе устройство не работает'
@@ -3491,16 +3527,25 @@ class VerniFileV3App:
         if win_access is None:
             return False, 0, False
 
-        import comtypes
-
         mtp_name = src.get("mtp_name") or src.get("label") or "Телефон MTP"
         mtp_path = src.get("mtp_path") or ""
         scanned = 0
         files_processed = 0
+        items_seen = 0
         dirs_done = 0
         completed_cleanly = False
         dev = None
         co_init = False
+        abort_evt = watchdog.get("abort") if watchdog else None
+
+        def _touch(cur_item: str = None):
+            if watchdog is not None:
+                watchdog["last_activity"] = time.monotonic()
+                if cur_item is not None:
+                    watchdog["current_item"] = cur_item
+
+        def _should_stop() -> bool:
+            return self.stop_flag.is_set() or (abort_evt is not None and abort_evt.is_set())
 
         allowed_exts = set()
         if "Фото" in want_cats:
@@ -3514,7 +3559,11 @@ class VerniFileV3App:
         if "Аудио" in want_cats:
             allowed_exts |= AUDIO_EXTS
 
-        skip_dirs = {"obb", "code_cache", "shader_cache", "webview", "lib", "oat", "dex"}
+        skip_dirs = {
+            "obb", "code_cache", "shader_cache", "webview", "lib", "oat", "dex",
+            "no_backup", "shared_prefs", "databases", "logs", "log",
+        }
+        skip_names = {".nomedia", "desktop.ini", "thumbs.db"}
         media_dir_re = re.compile(
             r"thumb|trash|cache|whatsapp|telegram|viber|dcim|pictures|movies|camera|huawei|download|documents|photo|video|gallery|screenshot|изображ|фото|видео|загрузк|документ|камера",
             re.IGNORECASE,
@@ -3571,13 +3620,13 @@ class VerniFileV3App:
 
         try:
             co_init = _win_com_init()
+            _touch("")
             self.root.after(0, self.status_var.set, f"Прямое WPD-подключение к телефону {mtp_name}...")
 
             devs = win_access.get_portable_devices() or []
             if not devs:
                 return False, 0, False
 
-            # Rank matched devices first, then try all others in case Huawei exposes multiple WPD endpoints
             preferred = []
             others = []
             for d in devs:
@@ -3597,13 +3646,13 @@ class VerniFileV3App:
 
             top_children = []
             for cand in preferred + others:
+                _touch("")
                 ch = _get_wpd_storages(cand)
                 if ch:
                     dev = cand
                     top_children = ch
                     break
 
-            # Close unused device handles
             for d in devs:
                 if d is not dev and hasattr(d, "close"):
                     try:
@@ -3612,7 +3661,6 @@ class VerniFileV3App:
                         pass
 
             if not top_children:
-                # Never block fallback! Let Shell.Application MTP walker try next.
                 return False, 0, False
 
             def is_wpd_dir(item, depth: int) -> bool:
@@ -3626,41 +3674,55 @@ class VerniFileV3App:
                     return True
                 if "file" in ct_s:
                     return False
-                # Fallback check by name/size
                 return getattr(item, "size", 0) == 0 and hasattr(item, "get_children") and "." not in str(getattr(item, "name", ""))
 
             def walk_wpd(node, rel_path: str, depth: int):
-                nonlocal scanned, files_processed, dirs_done
-                if depth > 14 or self.stop_flag.is_set():
+                nonlocal scanned, files_processed, items_seen, dirs_done
+                if depth > 14 or _should_stop():
                     return
                 dirs_done += 1
-                if dirs_done == 1 or dirs_done % 2 == 0:
-                    self.root.after(
-                        0,
-                        self._update_progress,
-                        min(95.0, 5.0 + (files_processed % 90)),
-                        f"Телефон ({mtp_name}): папка {rel_path} · Сохранено: {self.found_count}",
-                    )
+                _touch(rel_path)
+                self.root.after(
+                    0,
+                    self._update_progress,
+                    min(95.0, 5.0 + (files_processed % 90)),
+                    f"Телефон ({mtp_name}): папка {rel_path} · Сохранено: {self.found_count}",
+                )
                 children = _extract_wpd_children(node)
+                _touch(rel_path)
                 if not children:
+                    if watchdog is not None:
+                        watchdog["done_dirs"].add(rel_path)
                     return
 
+                # Separate files and folders; process user media folders FIRST and Android/data LAST
+                file_items = []
+                dir_items = []
                 for item in children:
-                    if self.stop_flag.is_set():
-                        return
-                    while self.pause_event.is_set() and not self.stop_flag.is_set():
-                        time.sleep(0.25)
-
                     iname = str(getattr(item, "name", "") or "").strip()
                     if not iname:
                         continue
-                    low = iname.lower()
-
                     if is_wpd_dir(item, depth + 1):
-                        if low in skip_dirs:
-                            continue
-                        next_rel = f"{rel_path}/{iname}" if rel_path else iname
-                        walk_wpd(item, next_rel, depth + 1)
+                        if iname.lower() not in skip_dirs:
+                            dir_items.append((iname, item))
+                    else:
+                        file_items.append((iname, item))
+
+                dir_items.sort(key=lambda pair: _phone_dir_priority(pair[0]))
+
+                for iname, item in file_items:
+                    if _should_stop():
+                        return
+                    while self.pause_event.is_set() and not _should_stop():
+                        _touch()
+                        time.sleep(0.25)
+
+                    items_seen += 1
+                    if items_seen % 15 == 0:
+                        _touch(rel_path)
+
+                    low = iname.lower()
+                    if low in skip_names:
                         continue
 
                     ext = os.path.splitext(low)[1]
@@ -3675,10 +3737,25 @@ class VerniFileV3App:
                     if not want:
                         continue
 
-                    fsize_est = int(getattr(item, "size", 0) or 0)
+                    raw_size = getattr(item, "size", None)
+                    fsize_est = int(raw_size or 0)
+                    # Skip 0-byte ghost entries (frequent cause of MTP ERROR_GEN_FAILURE stalls on Android)
+                    if raw_size is not None and fsize_est == 0 and not is_special:
+                        continue
                     if fsize_est > 0 and not self._check_dest_free_space(out_dir, fsize_est):
                         self.stop_flag.set()
                         return
+
+                    item_key = f"{rel_path}/{iname}"
+                    _touch(item_key)
+                    if fsize_est >= 8 * 1024 * 1024 or files_processed == 0 or files_processed % 5 == 0:
+                        sz_txt = f" ({format_size(fsize_est)})" if fsize_est > 0 else ""
+                        self.root.after(
+                            0,
+                            self._update_progress,
+                            min(95.0, 5.0 + (files_processed % 90)),
+                            f"Телефон ({mtp_name}): копирую {iname}{sz_txt} · Сохранено: {self.found_count}",
+                        )
 
                     safe_tmp = re.sub(r'[<>:"/\\|?*]', "_", iname)[:80] or f"item_{files_processed}"
                     tmp_path = os.path.join(stage_root, f"wpd_{files_processed}_{safe_tmp}")
@@ -3690,13 +3767,22 @@ class VerniFileV3App:
                         else:
                             continue
                     except Exception:
-                        # Locked/system file on phone -> silently skip with ZERO popup dialogs!
                         if os.path.exists(tmp_path):
                             try:
                                 os.remove(tmp_path)
                             except OSError:
                                 pass
+                        _touch(rel_path)
                         continue
+
+                    _touch(rel_path)
+                    if _should_stop():
+                        if os.path.exists(tmp_path):
+                            try:
+                                os.remove(tmp_path)
+                            except OSError:
+                                pass
+                        return
 
                     files_processed += 1
                     if os.path.isfile(tmp_path):
@@ -3717,13 +3803,22 @@ class VerniFileV3App:
                             f"Телефон ({mtp_name}): обработано {files_processed} · Сохранено: {self.found_count} ({format_size(self.recovered_bytes)})",
                         )
 
+                for iname, item in dir_items:
+                    if _should_stop():
+                        return
+                    next_rel = f"{rel_path}/{iname}" if rel_path else iname
+                    walk_wpd(item, next_rel, depth + 1)
+
+                if watchdog is not None and not _should_stop():
+                    watchdog["done_dirs"].add(rel_path)
+
             for st in top_children:
-                if self.stop_flag.is_set():
+                if _should_stop():
                     break
                 st_name = str(getattr(st, "name", "") or "Память телефона")
                 walk_wpd(st, st_name, 0)
 
-            completed_cleanly = not self.stop_flag.is_set()
+            completed_cleanly = not _should_stop()
             return True, scanned, completed_cleanly
         except Exception:
             return False, scanned, False
@@ -3738,8 +3833,9 @@ class VerniFileV3App:
     def _win_mtp_worker(self, src: dict, out_dir: str, want_cats: set):
         """
         Native Windows MTP phone scanner (Huawei P50, Samsung, Xiaomi, Honor, Pixel, etc.)
-        Primary: Direct Windows WPD API (mtp.win_access) — zero Explorer error popups, full USB speed!
-        Fallback: Medium-IL hidden STA PowerShell Shell.Application walker with FOF_NOERRORUI (1556).
+        Primary: Direct Windows WPD API (mtp.win_access) monitored by a 35s stall watchdog.
+        Fallback: Medium-IL hidden STA PowerShell Shell.Application walker with priority folder order,
+                  FOF_NOERRORUI (1556), popup auto-dismisser, and 25s stall watchdog with auto-resume!
         """
         scanned = 0
         seen = set()
@@ -3751,25 +3847,73 @@ class VerniFileV3App:
         stage_root = os.path.join(out_dir, f"_vernifile_mtp_{int(time.time())}")
         os.makedirs(stage_root, exist_ok=True)
 
-        # Try direct Windows WPD API first (eliminates Windows Explorer CopyHere error popups!)
-        try:
-            handled, wpd_scanned, wpd_done = self._run_win_wpd_mtp(src, out_dir, stage_root, want_cats, seen)
+        blocked_items = set()
+        completed_dirs = set()
+
+        # 1. Try direct Windows WPD API first in a watchdog-monitored thread (zero Explorer popups!)
+        wpd_abort = threading.Event()
+        wpd_state = {
+            "last_activity": time.monotonic(),
+            "current_item": "",
+            "done_dirs": completed_dirs,
+            "abort": wpd_abort,
+            "result": None,
+        }
+
+        def _wpd_runner():
+            try:
+                wpd_state["result"] = self._run_win_wpd_mtp(src, out_dir, stage_root, want_cats, seen, wpd_state)
+            except Exception:
+                wpd_state["result"] = (False, 0, False)
+
+        wpd_thread = threading.Thread(target=_wpd_runner, daemon=True)
+        wpd_thread.start()
+        last_wpd_stage_bytes = 0
+        wpd_stalled = False
+        while wpd_thread.is_alive():
+            if self.stop_flag.is_set():
+                wpd_abort.set()
+                wpd_thread.join(timeout=2.0)
+                break
+            if self.pause_event.is_set():
+                wpd_state["last_activity"] = time.monotonic()
+                time.sleep(0.25)
+                continue
+            cur_stage_b = _stage_total_bytes(stage_root)
+            if cur_stage_b != last_wpd_stage_bytes:
+                last_wpd_stage_bytes = cur_stage_b
+                wpd_state["last_activity"] = time.monotonic()
+            if (time.monotonic() - wpd_state["last_activity"]) >= 35.0:
+                wpd_stalled = True
+                wpd_abort.set()
+                stuck = wpd_state.get("current_item") or ""
+                if stuck:
+                    blocked_items.add(stuck)
+                self.root.after(
+                    0,
+                    self.status_var.set,
+                    f"Телефон ({mtp_name}): пропуск зависшего участка · продолжаю в резервном режиме...",
+                )
+                break
+            time.sleep(0.25)
+
+        if not wpd_stalled and wpd_state["result"] is not None:
+            handled, wpd_scanned, wpd_done = wpd_state["result"]
+            scanned += wpd_scanned
             if handled:
-                scanned = wpd_scanned
                 completed_cleanly = wpd_done
                 shutil.rmtree(stage_root, ignore_errors=True)
                 self._write_report(out_dir, f"Телефон MTP (WPD): {mtp_name}", scanned, completed_cleanly)
                 self.root.after(0, self._finish_scan, scanned, completed_cleanly)
                 return
-        except Exception:
-            pass
 
-        stop_file = os.path.join(stage_root, "_stop.flag")
-        events_file = os.path.join(stage_root, "_events.log")
-        cfg_file = os.path.join(stage_root, "_config.json")
-        ps_file = os.path.join(stage_root, "_mtp_scan.ps1")
+        if self.stop_flag.is_set():
+            shutil.rmtree(stage_root, ignore_errors=True)
+            self._write_report(out_dir, f"Телефон MTP: {mtp_name}", scanned, False)
+            self.root.after(0, self._finish_scan, scanned, False)
+            return
 
-        # Build allowed extensions & localized Windows Explorer Type keywords (works even with "Hide extensions" ON!)
+        # 2. Fallback / continuation via Medium-IL PowerShell Shell.Application with auto-resume stall watchdog
         allowed_exts = set()
         type_keywords = []
         if "Фото" in want_cats:
@@ -3788,16 +3932,6 @@ class VerniFileV3App:
             allowed_exts |= AUDIO_EXTS
             type_keywords.extend(["mp3", "wav", "m4a", "flac", "ogg", "аудио", "звук", "музык", "audio", "sound"])
 
-        cfg_payload = {
-            "targetPath": mtp_path,
-            "targetName": mtp_name,
-            "stageRoot": stage_root,
-            "stopFile": stop_file,
-            "eventsFile": events_file,
-            "allowedExts": sorted(allowed_exts),
-            "typeRegex": "|".join(sorted(set(type_keywords))),
-        }
-
         ps_code = r'''
 param([string]$ConfigFile)
 $ErrorActionPreference = 'SilentlyContinue'
@@ -3814,6 +3948,14 @@ $TypeRegex  = [string]$cfg.typeRegex
 $allowedExts = @{}
 foreach ($e in $cfg.allowedExts) {
     if ($e) { $allowedExts[$e.ToLower()] = $true }
+}
+$skipItems = @{}
+foreach ($s in $cfg.skipItems) {
+    if ($s) { $skipItems[$s.ToLower()] = $true }
+}
+$doneDirs = @{}
+foreach ($d in $cfg.doneDirs) {
+    if ($d) { $doneDirs[$d.ToLower()] = $true }
 }
 
 function Emit-Event([string]$line) {
@@ -3896,95 +4038,136 @@ $script:seq = 0
 $script:dirsDone = 0
 $script:seenFiles = 0
 $script:copiedFiles = 0
-$skipDirs = @('obb', 'code_cache', 'shader_cache', 'webview', 'lib', 'oat', 'dex')
+$skipDirs = @('obb', 'code_cache', 'shader_cache', 'webview', 'lib', 'oat', 'dex', 'no_backup', 'shared_prefs', 'databases', 'logs', 'log')
+$skipFiles = @('.nomedia', 'desktop.ini', 'thumbs.db')
+
+function Get-DirPrio([string]$dname) {
+    $l = $dname.ToLower()
+    if ($l -match '^(dcim|camera|pictures|movies|video|videos|download|downloads|documents|huawei|whatsapp|telegram|viber|vk|screenshots|\.thumbnails|thumbnails|\.trash|trash|recycle|music|recordings)$' -or $l -match 'dcim|photo|foto|camera|picture|thumb|trash|whatsapp|telegram|download|видео|фото|камера|изображ|загрузк|документ') {
+        return 0
+    }
+    if ($l -eq 'android') { return 2 }
+    return 1
+}
 
 function Walk-MtpFolder($folder, [string]$relPath, [int]$depth) {
     if ($depth -gt 12 -or (Test-Path $StopFile)) { return }
+    $relLow = $relPath.ToLower()
+    if ($doneDirs.ContainsKey($relLow) -or $skipItems.ContainsKey($relLow)) { return }
+
     $script:dirsDone++
-    if ($script:dirsDone -eq 1 -or ($script:dirsDone % 2 -eq 0)) {
-        Emit-Event ("DIR|" + $relPath)
-    }
+    Emit-Event ("DIR|" + $relPath)
+
     $items = @()
     try { $items = @($folder.Items()) } catch { return }
+
+    $filesList = @()
+    $dirsList  = @()
     foreach ($it in $items) {
         if (Test-Path $StopFile) { return }
-        $name = [string]$it.Name
-        if (-not $name) { continue }
-        $low = $name.ToLower()
+        $nm = [string]$it.Name
+        if (-not $nm) { continue }
         if ($it.IsFolder) {
-            if ($skipDirs -contains $low) { continue }
-            $subFolder = Open-ShellFolder $it
-            if ($subFolder) {
-                $nextRel = if ($relPath) { "$relPath/$name" } else { $name }
-                Walk-MtpFolder $subFolder $nextRel ($depth + 1)
-            }
+            if ($skipDirs -notcontains $nm.ToLower()) { $dirsList += $it }
         } else {
-            $script:seenFiles++
-            $ext = [System.IO.Path]::GetExtension($low)
-            $itype = if ($it.Type) { ([string]$it.Type).ToLower() } else { '' }
-            $isSpecial = ($low -like '*thumbdata*') -or ($low -like '.trashed-*')
-            $inMediaDir = ($relPath.ToLower() -match 'thumb|trash|cache|whatsapp|telegram|viber|dcim|pictures|movies|camera|huawei|download|documents|photo|video|gallery|screenshot|изображ|фото|видео|загрузк|документ|камера')
-
-            $want = $false
-            if ($isSpecial) { $want = $true }
-            elseif ($ext -and $allowedExts.ContainsKey($ext)) { $want = $true }
-            elseif ($TypeRegex -and $itype -and ($itype -match $TypeRegex)) { $want = $true }
-            elseif ((-not $ext) -and $inMediaDir) { $want = $true }
-            if (-not $want) { continue }
-
-            $script:seq++
-            $slot = Join-Path $StageRoot ("s_" + $script:seq)
-            New-Item -ItemType Directory -Path $slot -Force | Out-Null
-            $slotNs = $sh.Namespace($slot)
-            if (-not $slotNs) {
-                Remove-Item -LiteralPath $slot -Recurse -Force
-                continue
-            }
-            try {
-                # Flag 1556 = FOF_SILENT (4) | FOF_NOCONFIRMATION (16) | FOF_NOCONFIRMMKDIR (512) | FOF_NOERRORUI (1024)
-                $slotNs.CopyHere($it, 1556)
-            } catch {
-                Remove-Item -LiteralPath $slot -Recurse -Force
-                continue
-            }
-
-            $copied = $null
-            $lastLen = -1
-            $stableTicks = 0
-            for ($w = 0; $w -lt 240; $w++) {
-                if (Test-Path $StopFile) { break }
-                $found = @(Get-ChildItem -LiteralPath $slot -File -Force)
-                if ($found.Count -gt 0) {
-                    $f0 = $found[0]
-                    $curLen = $f0.Length
-                    if ($curLen -gt 0 -and $curLen -eq $lastLen) {
-                        $stableTicks++
-                        if ($stableTicks -ge 1) {
-                            try {
-                                $fs = [System.IO.File]::Open($f0.FullName, 'Open', 'Read', 'None')
-                                $fs.Close()
-                                $copied = $f0
-                                break
-                            } catch {}
-                        }
-                    } else {
-                        $stableTicks = 0
-                    }
-                    $lastLen = $curLen
-                } elseif ($w -gt 40) {
-                    # Nothing appeared after 6 seconds -> skip stuck item
-                    break
-                }
-                Start-Sleep -Milliseconds 150
-            }
-
-            if ($copied) {
-                $script:copiedFiles++
-                Emit-Event ("FILE|" + $copied.FullName + "|" + $relPath + "|" + $name + "|" + $slot)
-            } else {
-                Remove-Item -LiteralPath $slot -Recurse -Force
-            }
+            $filesList += $it
         }
+    }
+
+    foreach ($it in $filesList) {
+        if (Test-Path $StopFile) { return }
+        $name = [string]$it.Name
+        $low = $name.ToLower()
+        $itemKey = ($relPath + "/" + $name).ToLower()
+        if ($skipFiles -contains $low -or $skipItems.ContainsKey($itemKey)) { continue }
+
+        $script:seenFiles++
+        if ($script:seenFiles % 25 -eq 0) {
+            Emit-Event ("HB|" + $script:seenFiles + "|" + $relPath)
+        }
+
+        $ext = [System.IO.Path]::GetExtension($low)
+        $itype = if ($it.Type) { ([string]$it.Type).ToLower() } else { '' }
+        $isSpecial = ($low -like '*thumbdata*') -or ($low -like '.trashed-*')
+        $inMediaDir = ($relLow -match 'thumb|trash|cache|whatsapp|telegram|viber|dcim|pictures|movies|camera|huawei|download|documents|photo|video|gallery|screenshot|изображ|фото|видео|загрузк|документ|камера')
+
+        $want = $false
+        if ($isSpecial) { $want = $true }
+        elseif ($ext -and $allowedExts.ContainsKey($ext)) { $want = $true }
+        elseif ($TypeRegex -and $itype -and ($itype -match $TypeRegex)) { $want = $true }
+        elseif ((-not $ext) -and $inMediaDir) { $want = $true }
+        if (-not $want) { continue }
+
+        Emit-Event ("TRY|" + $relPath + "/" + $name + "|" + $name)
+
+        $script:seq++
+        $slot = Join-Path $StageRoot ("s_" + $script:seq)
+        New-Item -ItemType Directory -Path $slot -Force | Out-Null
+        $slotNs = $sh.Namespace($slot)
+        if (-not $slotNs) {
+            Remove-Item -LiteralPath $slot -Recurse -Force
+            continue
+        }
+        try {
+            # Flag 1556 = FOF_SILENT (4) | FOF_NOCONFIRMATION (16) | FOF_NOCONFIRMMKDIR (512) | FOF_NOERRORUI (1024)
+            $slotNs.CopyHere($it, 1556)
+        } catch {
+            Remove-Item -LiteralPath $slot -Recurse -Force
+            continue
+        }
+
+        $copied = $null
+        $lastLen = -1
+        $stableTicks = 0
+        for ($w = 0; $w -lt 240; $w++) {
+            if (Test-Path $StopFile) { break }
+            $found = @(Get-ChildItem -LiteralPath $slot -File -Force)
+            if ($found.Count -gt 0) {
+                $f0 = $found[0]
+                $curLen = $f0.Length
+                if ($curLen -gt 0 -and $curLen -eq $lastLen) {
+                    $stableTicks++
+                    if ($stableTicks -ge 1) {
+                        try {
+                            $fs = [System.IO.File]::Open($f0.FullName, 'Open', 'Read', 'None')
+                            $fs.Close()
+                            $copied = $f0
+                            break
+                        } catch {}
+                    }
+                } else {
+                    $stableTicks = 0
+                }
+                $lastLen = $curLen
+            } elseif ($w -gt 35) {
+                # Nothing appeared after ~5 seconds -> skip stuck item
+                break
+            }
+            Start-Sleep -Milliseconds 150
+        }
+
+        if ($copied) {
+            $script:copiedFiles++
+            Emit-Event ("FILE|" + $copied.FullName + "|" + $relPath + "|" + $name + "|" + $slot)
+        } else {
+            Remove-Item -LiteralPath $slot -Recurse -Force
+        }
+    }
+
+    $sortedDirs = @($dirsList | Sort-Object { Get-DirPrio ([string]$_.Name) }, { ([string]$_.Name).ToLower() })
+    foreach ($it in $sortedDirs) {
+        if (Test-Path $StopFile) { return }
+        $dname = [string]$it.Name
+        $nextRel = if ($relPath) { "$relPath/$dname" } else { $dname }
+        if ($doneDirs.ContainsKey($nextRel.ToLower()) -or $skipItems.ContainsKey($nextRel.ToLower())) { continue }
+        $subFolder = Open-ShellFolder $it
+        if ($subFolder) {
+            Walk-MtpFolder $subFolder $nextRel ($depth + 1)
+        }
+    }
+
+    if (-not (Test-Path $StopFile)) {
+        Emit-Event ("DONE_DIR|" + $relPath)
     }
 }
 
@@ -4002,110 +4185,207 @@ Emit-Event ("MTP_DONE|" + $script:dirsDone + "|" + $script:seenFiles + "|" + $sc
         got_empty = False
         got_not_found = False
         files_processed = 0
+        stall_recoveries = 0
+        max_stall_recoveries = 20
         popup_stop = threading.Event()
         popup_thread = threading.Thread(target=_dismiss_win_mtp_error_popups, args=(popup_stop,), daemon=True)
         popup_thread.start()
         try:
-            with open(cfg_file, "w", encoding="utf-8") as cf:
-                json.dump(cfg_payload, cf, ensure_ascii=False)
+            ps_file = os.path.join(stage_root, "_mtp_scan.ps1")
             with open(ps_file, "w", encoding="utf-8-sig") as pf:
                 pf.write(ps_code)
-            with open(events_file, "w", encoding="utf-8") as ef:
-                ef.write("")
 
-            self.root.after(0, self.status_var.set, f"Подключение к телефону {mtp_name} по MTP...")
-            proc = spawn_windows_mtp_powershell(ps_file, cfg_file)
+            run_idx = 0
+            while not self.stop_flag.is_set():
+                run_idx += 1
+                run_stage = os.path.join(stage_root, f"r_{run_idx}")
+                os.makedirs(run_stage, exist_ok=True)
+                stop_file = os.path.join(run_stage, "_stop.flag")
+                events_file = os.path.join(run_stage, "_events.log")
+                cfg_file = os.path.join(run_stage, "_config.json")
 
-            read_pos = 0
-            done_signal = False
-            while not done_signal:
-                if self.stop_flag.is_set():
-                    try:
-                        with open(stop_file, "w", encoding="utf-8") as sf:
-                            sf.write("1")
-                    except OSError:
-                        pass
-                    break
-                while self.pause_event.is_set() and not self.stop_flag.is_set():
-                    time.sleep(0.25)
+                cfg_payload = {
+                    "targetPath": mtp_path,
+                    "targetName": mtp_name,
+                    "stageRoot": run_stage,
+                    "stopFile": stop_file,
+                    "eventsFile": events_file,
+                    "allowedExts": sorted(allowed_exts),
+                    "typeRegex": "|".join(sorted(set(type_keywords))),
+                    "skipItems": sorted(blocked_items),
+                    "doneDirs": sorted(completed_dirs),
+                }
+                with open(cfg_file, "w", encoding="utf-8") as cf:
+                    json.dump(cfg_payload, cf, ensure_ascii=False)
+                with open(events_file, "w", encoding="utf-8") as ef:
+                    ef.write("")
 
-                new_lines = []
-                try:
-                    with open(events_file, "rb") as ef:
-                        ef.seek(read_pos)
-                        raw_chunk = ef.read()
-                        if raw_chunk:
-                            last_nl = raw_chunk.rfind(b"\n")
-                            if last_nl != -1:
-                                read_pos += last_nl + 1
-                                new_lines = raw_chunk[:last_nl].decode("utf-8", errors="replace").splitlines()
-                except OSError:
-                    pass
+                if run_idx == 1:
+                    self.root.after(0, self.status_var.set, f"Подключение к телефону {mtp_name} по MTP...")
+                proc = spawn_windows_mtp_powershell(ps_file, cfg_file)
 
-                for raw_line in new_lines:
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    if line == "MTP_EMPTY":
-                        got_empty = True
-                        done_signal = True
-                        break
-                    if line == "MTP_NOT_FOUND":
-                        got_not_found = True
-                        done_signal = True
-                        break
-                    if line.startswith("MTP_DONE"):
-                        completed_cleanly = not self.stop_flag.is_set()
-                        done_signal = True
-                        break
-                    if line.startswith("DIR|"):
-                        rel_dir = line[4:]
-                        self.root.after(
-                            0,
-                            self._update_progress,
-                            min(95.0, 5.0 + (files_processed % 90)),
-                            f"Телефон ({mtp_name}): папка {rel_dir} · Сохранено: {self.found_count}",
-                        )
-                    elif line.startswith("FILE|"):
-                        parts = line.split("|", 4)
-                        if len(parts) >= 5:
-                            staged_path, rel_dir, orig_name, slot_dir = parts[1], parts[2], parts[3], parts[4]
-                            files_processed += 1
-                            if os.path.isfile(staged_path):
-                                scanned += self._process_phone_file(
-                                    staged_path, orig_name, out_dir, want_cats, seen, move_file=True
-                                )
-                            shutil.rmtree(slot_dir, ignore_errors=True)
-                            if files_processed == 1 or files_processed % 3 == 0:
-                                self.root.after(
-                                    0,
-                                    self._update_progress,
-                                    min(95.0, 5.0 + (files_processed % 90)),
-                                    f"Телефон ({mtp_name}): обработано {files_processed} · Сохранено: {self.found_count} ({format_size(self.recovered_bytes)})",
-                                )
+                read_pos = 0
+                done_signal = False
+                stalled_this_run = False
+                last_activity_ts = time.monotonic()
+                last_stage_bytes = 0
+                last_dir = ""
+                last_try_key = ""
+                last_try_name = ""
 
-                if done_signal:
-                    break
-                if not new_lines:
-                    if proc.poll() is not None:
-                        # Process exited — do one final flush read
-                        time.sleep(0.2)
+                while not done_signal:
+                    if self.stop_flag.is_set():
                         try:
-                            with open(events_file, "rb") as ef:
-                                ef.seek(read_pos)
-                                tail = ef.read().decode("utf-8", errors="replace").strip()
-                            if "MTP_EMPTY" in tail:
-                                got_empty = True
-                            elif "MTP_NOT_FOUND" in tail:
-                                got_not_found = True
-                            elif "MTP_DONE" in tail:
-                                completed_cleanly = not self.stop_flag.is_set()
+                            with open(stop_file, "w", encoding="utf-8") as sf:
+                                sf.write("1")
                         except OSError:
                             pass
                         break
-                    time.sleep(0.08)
+                    while self.pause_event.is_set() and not self.stop_flag.is_set():
+                        last_activity_ts = time.monotonic()
+                        time.sleep(0.25)
 
-            if got_empty:
+                    new_lines = []
+                    try:
+                        with open(events_file, "rb") as ef:
+                            ef.seek(read_pos)
+                            raw_chunk = ef.read()
+                            if raw_chunk:
+                                last_nl = raw_chunk.rfind(b"\n")
+                                if last_nl != -1:
+                                    read_pos += last_nl + 1
+                                    new_lines = raw_chunk[:last_nl].decode("utf-8", errors="replace").splitlines()
+                    except OSError:
+                        pass
+
+                    if new_lines:
+                        last_activity_ts = time.monotonic()
+
+                    for raw_line in new_lines:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        if line == "MTP_EMPTY":
+                            got_empty = True
+                            done_signal = True
+                            break
+                        if line == "MTP_NOT_FOUND":
+                            got_not_found = True
+                            done_signal = True
+                            break
+                        if line.startswith("MTP_DONE"):
+                            completed_cleanly = not self.stop_flag.is_set()
+                            done_signal = True
+                            break
+                        if line.startswith("DONE_DIR|"):
+                            completed_dirs.add(line[9:])
+                            last_try_key = ""
+                        elif line.startswith("DIR|"):
+                            last_dir = line[4:]
+                            last_try_key = ""
+                            self.root.after(
+                                0,
+                                self._update_progress,
+                                min(95.0, 5.0 + (files_processed % 90)),
+                                f"Телефон ({mtp_name}): папка {last_dir} · Сохранено: {self.found_count}",
+                            )
+                        elif line.startswith("HB|"):
+                            hb_parts = line.split("|", 2)
+                            hb_dir = hb_parts[2] if len(hb_parts) >= 3 else last_dir
+                            self.root.after(
+                                0,
+                                self._update_progress,
+                                min(95.0, 5.0 + (files_processed % 90)),
+                                f"Телефон ({mtp_name}): проверка {hb_dir} · Сохранено: {self.found_count}",
+                            )
+                        elif line.startswith("TRY|"):
+                            t_parts = line.split("|", 2)
+                            last_try_key = t_parts[1] if len(t_parts) >= 2 else ""
+                            last_try_name = t_parts[2] if len(t_parts) >= 3 else os.path.basename(last_try_key)
+                            self.root.after(
+                                0,
+                                self._update_progress,
+                                min(95.0, 5.0 + (files_processed % 90)),
+                                f"Телефон ({mtp_name}): копирую {last_try_name} · Сохранено: {self.found_count}",
+                            )
+                        elif line.startswith("FILE|"):
+                            last_try_key = ""
+                            parts = line.split("|", 4)
+                            if len(parts) >= 5:
+                                staged_path, rel_dir, orig_name, slot_dir = parts[1], parts[2], parts[3], parts[4]
+                                files_processed += 1
+                                if os.path.isfile(staged_path):
+                                    scanned += self._process_phone_file(
+                                        staged_path, orig_name, out_dir, want_cats, seen, move_file=True
+                                    )
+                                shutil.rmtree(slot_dir, ignore_errors=True)
+                                if files_processed == 1 or files_processed % 3 == 0:
+                                    self.root.after(
+                                        0,
+                                        self._update_progress,
+                                        min(95.0, 5.0 + (files_processed % 90)),
+                                        f"Телефон ({mtp_name}): обработано {files_processed} · Сохранено: {self.found_count} ({format_size(self.recovered_bytes)})",
+                                    )
+
+                    if done_signal:
+                        break
+                    if not new_lines:
+                        if proc.poll() is not None:
+                            time.sleep(0.2)
+                            try:
+                                with open(events_file, "rb") as ef:
+                                    ef.seek(read_pos)
+                                    tail = ef.read().decode("utf-8", errors="replace").strip()
+                                if "MTP_EMPTY" in tail:
+                                    got_empty = True
+                                elif "MTP_NOT_FOUND" in tail:
+                                    got_not_found = True
+                                elif "MTP_DONE" in tail:
+                                    completed_cleanly = not self.stop_flag.is_set()
+                            except OSError:
+                                pass
+                            done_signal = True
+                            break
+
+                        # Watchdog: check if a big file is actively growing on disk before declaring stall
+                        cur_b = _stage_total_bytes(run_stage)
+                        if cur_b != last_stage_bytes:
+                            last_stage_bytes = cur_b
+                            last_activity_ts = time.monotonic()
+                        elif (time.monotonic() - last_activity_ts) >= 25.0:
+                            stalled_this_run = True
+                            break
+                        time.sleep(0.08)
+
+                # Cleanup current PowerShell process
+                if proc:
+                    if proc.poll() is None:
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                    if hasattr(proc, "close"):
+                        proc.close()
+                    proc = None
+                shutil.rmtree(run_stage, ignore_errors=True)
+
+                if stalled_this_run and not self.stop_flag.is_set() and stall_recoveries < max_stall_recoveries:
+                    stall_recoveries += 1
+                    offender = last_try_key or last_dir
+                    if offender:
+                        blocked_items.add(offender)
+                    short_off = os.path.basename(offender) if offender else "файл"
+                    self.root.after(
+                        0,
+                        self._update_progress,
+                        min(95.0, 5.0 + (files_processed % 90)),
+                        f"Телефон ({mtp_name}): пропуск зависшего «{short_off}» · продолжаю автоматически (Сохранено: {self.found_count})",
+                    )
+                    time.sleep(0.8)
+                    continue
+                break
+
+            if got_empty and self.found_count == 0:
                 self.root.after(
                     0,
                     messagebox.showwarning,
@@ -4115,7 +4395,7 @@ Emit-Event ("MTP_DONE|" + $script:dirsDone + "|" + $script:seenFiles + "|" + $sc
                     "2. В шторке USB выберите «Передача файлов» (MTP).\n"
                     "3. Нажмите «Начать восстановление» ещё раз.",
                 )
-            elif got_not_found:
+            elif got_not_found and self.found_count == 0:
                 self.root.after(
                     0,
                     messagebox.showwarning,
