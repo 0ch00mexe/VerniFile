@@ -2802,7 +2802,25 @@ class VerniFileV3App:
         try:
             with open(cp, "r", encoding="utf-8") as cf:
                 d = json.load(cf)
-            if d.get("device") == device and int(d.get("offset", 0)) > 0:
+            if d.get("kind", "disk") == "disk" and d.get("device") == device and int(d.get("offset", 0)) > 0:
+                return d
+        except Exception:
+            pass
+        return None
+
+    def _load_mtp_checkpoint(self, out_dir: str, device: str, mtp_name: str):
+        cp = os.path.join(out_dir, CHECKPOINT_FILENAME)
+        if not os.path.isfile(cp):
+            return None
+        try:
+            with open(cp, "r", encoding="utf-8") as cf:
+                d = json.load(cf)
+            if d.get("kind") != "win_mtp":
+                return None
+            same_dev = (device and d.get("device") == device) or (
+                mtp_name and d.get("mtp_name") == mtp_name
+            )
+            if same_dev and (d.get("done_files") or d.get("done_dirs")):
                 return d
         except Exception:
             pass
@@ -2875,6 +2893,8 @@ class VerniFileV3App:
         skip_mft = False
         prev_found = 0
         prev_seq = 0
+        prev_recovered_bytes = 0
+        mtp_resume_cp = None
         if src["kind"] == "disk":
             cp = self._load_checkpoint(abs_out, src["device"])
             if cp:
@@ -2891,6 +2911,24 @@ class VerniFileV3App:
                     prev_seq = int(cp.get("file_seq", prev_found))
                 else:
                     self._clear_checkpoint(abs_out)
+        elif src["kind"] == "win_mtp":
+            cp = self._load_mtp_checkpoint(abs_out, src["device"], src.get("mtp_name", ""))
+            if cp:
+                done_f_cnt = len(cp.get("done_files", []))
+                done_d_cnt = len(cp.get("done_dirs", []))
+                resume = messagebox.askyesno(
+                    "Продолжить с места остановки?",
+                    f"Найдено незавершённое сканирование телефона «{src.get('mtp_name') or src['label']}».\n"
+                    f"Уже обработано файлов: {done_f_cnt} (пройдено папок: {done_d_cnt}, сохранено: {cp.get('found_count', 0)}).\n\n"
+                    f"Продолжить ровно с этого места без повтора?",
+                )
+                if resume:
+                    mtp_resume_cp = cp
+                    prev_found = int(cp.get("found_count", 0))
+                    prev_seq = int(cp.get("file_seq", prev_found))
+                    prev_recovered_bytes = int(cp.get("recovered_bytes", 0))
+                else:
+                    self._clear_checkpoint(abs_out)
 
         self.last_out_dir = abs_out
         self.done_banner.pack_forget()
@@ -2900,7 +2938,7 @@ class VerniFileV3App:
         self.found_count = prev_found
         self.file_seq = prev_seq
         self.skipped_broken = 0
-        self.recovered_bytes = 0
+        self.recovered_bytes = prev_recovered_bytes
         self.stop_flag.clear()
         self.pause_event.clear()
         self.is_scanning = True
@@ -2921,7 +2959,7 @@ class VerniFileV3App:
 
         if src["kind"] == "win_mtp":
             threading.Thread(
-                target=self._win_mtp_worker, args=(src, abs_out, want_cats), daemon=True
+                target=self._win_mtp_worker, args=(src, abs_out, want_cats, mtp_resume_cp), daemon=True
             ).start()
         elif src["kind"] == "phone":
             threading.Thread(
@@ -3676,9 +3714,20 @@ class VerniFileV3App:
                     return False
                 return getattr(item, "size", 0) == 0 and hasattr(item, "get_children") and "." not in str(getattr(item, "name", ""))
 
+            done_dirs_set = watchdog.get("done_dirs") if watchdog is not None else set()
+            done_files_set = watchdog.get("done_files") if watchdog is not None else set()
+            blocked_set = watchdog.get("blocked_items") if watchdog is not None else set()
+            save_cp_cb = watchdog.get("save_cp") if watchdog is not None else None
+            done_dirs_low = {d.lower() for d in done_dirs_set}
+            done_files_low = {f.lower() for f in done_files_set}
+            blocked_low = {b.lower() for b in blocked_set}
+
             def walk_wpd(node, rel_path: str, depth: int):
                 nonlocal scanned, files_processed, items_seen, dirs_done
                 if depth > 14 or _should_stop():
+                    return
+                rel_low = rel_path.lower()
+                if rel_low in done_dirs_low or rel_low in blocked_low:
                     return
                 dirs_done += 1
                 _touch(rel_path)
@@ -3691,8 +3740,10 @@ class VerniFileV3App:
                 children = _extract_wpd_children(node)
                 _touch(rel_path)
                 if not children:
-                    if watchdog is not None:
-                        watchdog["done_dirs"].add(rel_path)
+                    done_dirs_set.add(rel_path)
+                    done_dirs_low.add(rel_low)
+                    if save_cp_cb:
+                        save_cp_cb(scanned)
                     return
 
                 # Separate files and folders; process user media folders FIRST and Android/data LAST
@@ -3725,6 +3776,11 @@ class VerniFileV3App:
                     if low in skip_names:
                         continue
 
+                    item_key = f"{rel_path}/{iname}"
+                    item_low = item_key.lower()
+                    if item_low in done_files_low or item_low in blocked_low:
+                        continue
+
                     ext = os.path.splitext(low)[1]
                     is_special = ("thumbdata" in low) or low.startswith(".trashed-")
                     want = False
@@ -3746,7 +3802,6 @@ class VerniFileV3App:
                         self.stop_flag.set()
                         return
 
-                    item_key = f"{rel_path}/{iname}"
                     _touch(item_key)
                     if fsize_est >= 8 * 1024 * 1024 or files_processed == 0 or files_processed % 5 == 0:
                         sz_txt = f" ({format_size(fsize_est)})" if fsize_est > 0 else ""
@@ -3795,6 +3850,11 @@ class VerniFileV3App:
                             except OSError:
                                 pass
 
+                    done_files_set.add(item_key)
+                    done_files_low.add(item_low)
+                    if save_cp_cb and (files_processed == 1 or files_processed % 10 == 0):
+                        save_cp_cb(scanned)
+
                     if files_processed == 1 or files_processed % 3 == 0:
                         self.root.after(
                             0,
@@ -3809,8 +3869,11 @@ class VerniFileV3App:
                     next_rel = f"{rel_path}/{iname}" if rel_path else iname
                     walk_wpd(item, next_rel, depth + 1)
 
-                if watchdog is not None and not _should_stop():
-                    watchdog["done_dirs"].add(rel_path)
+                if not _should_stop():
+                    done_dirs_set.add(rel_path)
+                    done_dirs_low.add(rel_low)
+                    if save_cp_cb:
+                        save_cp_cb(scanned)
 
             for st in top_children:
                 if _should_stop():
@@ -3830,15 +3893,16 @@ class VerniFileV3App:
                     pass
             _win_com_uninit(co_init)
 
-    def _win_mtp_worker(self, src: dict, out_dir: str, want_cats: set):
+    def _win_mtp_worker(self, src: dict, out_dir: str, want_cats: set, resume_cp: dict = None):
         """
         Native Windows MTP phone scanner (Huawei P50, Samsung, Xiaomi, Honor, Pixel, etc.)
         Primary: Direct Windows WPD API (mtp.win_access) monitored by a 35s stall watchdog.
         Fallback: Medium-IL hidden STA PowerShell Shell.Application walker with priority folder order,
-                  FOF_NOERRORUI (1556), popup auto-dismisser, and 25s stall watchdog with auto-resume!
+                  FOF_NOERRORUI (1556), popup auto-dismisser, persistent checkpoint journal,
+                  and 25s stall watchdog with auto-resume!
         """
-        scanned = 0
-        seen = set()
+        scanned = int(resume_cp.get("scanned", 0)) if resume_cp else 0
+        seen = set(resume_cp.get("seen_fps", [])) if resume_cp else set()
         completed_cleanly = False
         mtp_name = src.get("mtp_name") or src.get("label") or "Телефон MTP"
         mtp_path = src.get("mtp_path") or ""
@@ -3847,8 +3911,31 @@ class VerniFileV3App:
         stage_root = os.path.join(out_dir, f"_vernifile_mtp_{int(time.time())}")
         os.makedirs(stage_root, exist_ok=True)
 
-        blocked_items = set()
-        completed_dirs = set()
+        blocked_items = set(resume_cp.get("blocked_items", [])) if resume_cp else set()
+        completed_dirs = set(resume_cp.get("done_dirs", [])) if resume_cp else set()
+        completed_files = set(resume_cp.get("done_files", [])) if resume_cp else set()
+        cp_lock = threading.Lock()
+
+        def _save_mtp_cp(extra_scanned: int = 0):
+            with cp_lock:
+                if not completed_files and not completed_dirs and not blocked_items:
+                    return
+                self._save_checkpoint(
+                    out_dir,
+                    {
+                        "kind": "win_mtp",
+                        "device": src.get("device", ""),
+                        "mtp_name": mtp_name,
+                        "done_dirs": sorted(completed_dirs),
+                        "done_files": sorted(completed_files),
+                        "blocked_items": sorted(blocked_items),
+                        "seen_fps": sorted(seen),
+                        "found_count": self.found_count,
+                        "file_seq": self.file_seq,
+                        "recovered_bytes": self.recovered_bytes,
+                        "scanned": scanned + extra_scanned,
+                    },
+                )
 
         # 1. Try direct Windows WPD API first in a watchdog-monitored thread (zero Explorer popups!)
         wpd_abort = threading.Event()
@@ -3856,6 +3943,9 @@ class VerniFileV3App:
             "last_activity": time.monotonic(),
             "current_item": "",
             "done_dirs": completed_dirs,
+            "done_files": completed_files,
+            "blocked_items": blocked_items,
+            "save_cp": _save_mtp_cp,
             "abort": wpd_abort,
             "result": None,
         }
@@ -3889,6 +3979,7 @@ class VerniFileV3App:
                 stuck = wpd_state.get("current_item") or ""
                 if stuck:
                     blocked_items.add(stuck)
+                _save_mtp_cp()
                 self.root.after(
                     0,
                     self.status_var.set,
@@ -3902,12 +3993,17 @@ class VerniFileV3App:
             scanned += wpd_scanned
             if handled:
                 completed_cleanly = wpd_done
+                if completed_cleanly:
+                    self._clear_checkpoint(out_dir)
+                else:
+                    _save_mtp_cp()
                 shutil.rmtree(stage_root, ignore_errors=True)
                 self._write_report(out_dir, f"Телефон MTP (WPD): {mtp_name}", scanned, completed_cleanly)
                 self.root.after(0, self._finish_scan, scanned, completed_cleanly)
                 return
 
         if self.stop_flag.is_set():
+            _save_mtp_cp()
             shutil.rmtree(stage_root, ignore_errors=True)
             self._write_report(out_dir, f"Телефон MTP: {mtp_name}", scanned, False)
             self.root.after(0, self._finish_scan, scanned, False)
@@ -4212,7 +4308,7 @@ Emit-Event ("MTP_DONE|" + $script:dirsDone + "|" + $script:seenFiles + "|" + $sc
                     "eventsFile": events_file,
                     "allowedExts": sorted(allowed_exts),
                     "typeRegex": "|".join(sorted(set(type_keywords))),
-                    "skipItems": sorted(blocked_items),
+                    "skipItems": sorted(blocked_items | completed_files),
                     "doneDirs": sorted(completed_dirs),
                 }
                 with open(cfg_file, "w", encoding="utf-8") as cf:
@@ -4280,6 +4376,7 @@ Emit-Event ("MTP_DONE|" + $script:dirsDone + "|" + $script:seenFiles + "|" + $sc
                         if line.startswith("DONE_DIR|"):
                             completed_dirs.add(line[9:])
                             last_try_key = ""
+                            _save_mtp_cp()
                         elif line.startswith("DIR|"):
                             last_dir = line[4:]
                             last_try_key = ""
@@ -4319,6 +4416,9 @@ Emit-Event ("MTP_DONE|" + $script:dirsDone + "|" + $script:seenFiles + "|" + $sc
                                         staged_path, orig_name, out_dir, want_cats, seen, move_file=True
                                     )
                                 shutil.rmtree(slot_dir, ignore_errors=True)
+                                completed_files.add(f"{rel_dir}/{orig_name}")
+                                if files_processed == 1 or files_processed % 10 == 0:
+                                    _save_mtp_cp()
                                 if files_processed == 1 or files_processed % 3 == 0:
                                     self.root.after(
                                         0,
@@ -4374,6 +4474,7 @@ Emit-Event ("MTP_DONE|" + $script:dirsDone + "|" + $script:seenFiles + "|" + $sc
                     offender = last_try_key or last_dir
                     if offender:
                         blocked_items.add(offender)
+                    _save_mtp_cp()
                     short_off = os.path.basename(offender) if offender else "файл"
                     self.root.after(
                         0,
@@ -4406,6 +4507,10 @@ Emit-Event ("MTP_DONE|" + $script:dirsDone + "|" + $script:seenFiles + "|" + $sc
             self.root.after(0, messagebox.showerror, "Ошибка чтения телефона MTP", str(exc))
         finally:
             popup_stop.set()
+            if completed_cleanly:
+                self._clear_checkpoint(out_dir)
+            else:
+                _save_mtp_cp()
             if proc:
                 if proc.poll() is None:
                     try:
