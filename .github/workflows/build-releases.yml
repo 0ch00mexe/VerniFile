@@ -29,13 +29,20 @@ jobs:
           python -m pip install --upgrade pip pyinstaller "comtypes>=1.4.10"
           git clone --depth 1 https://github.com/Heribert17/mtp.git _wpd_mtp
           @'
-          import importlib.util, pathlib, py_compile, shutil, subprocess, sys, sysconfig
+          import importlib, importlib.util, pathlib, py_compile, shutil, subprocess, sys, sysconfig
 
-          repo = pathlib.Path("_wpd_mtp")
+          def find_wpd_spec():
+              importlib.invalidate_caches()
+              try:
+                  return importlib.util.find_spec("mtp.win_access")
+              except ModuleNotFoundError:
+                  return None
+
+          repo = pathlib.Path("_wpd_mtp").resolve()
           if (repo / "pyproject.toml").exists() or (repo / "setup.py").exists():
               subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", str(repo)], check=False)
 
-          if importlib.util.find_spec("mtp.win_access") is None:
+          if find_wpd_spec() is None:
               matches = list(repo.rglob("win_access.py"))
               assert matches, f"win_access.py not found in {list(repo.rglob('*.py'))}"
               src_dir = matches[0].parent
@@ -50,7 +57,7 @@ jobs:
                   init_py.write_text("", encoding="utf-8")
 
           shutil.rmtree(repo, ignore_errors=True)
-          spec = importlib.util.find_spec("mtp.win_access")
+          spec = find_wpd_spec()
           assert spec and spec.origin, "mtp.win_access missing after install"
           py_compile.compile(spec.origin, doraise=True)
           print("WPD MTP OK:", spec.origin)
