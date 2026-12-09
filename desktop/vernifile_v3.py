@@ -351,13 +351,71 @@ def find_huawei_hisuite_backup_dirs():
     return found
 
 
+def _load_win_wpd_module():
+    """
+    Load native Windows Portable Devices (WPD / PortableDeviceApi.dll) backend via mtp + comtypes.
+    Sets a writable comtypes gen_dir so PyInstaller --onefile works without read-only errors.
+    """
+    if not sys.platform.startswith("win"):
+        return None
+    try:
+        import comtypes
+        import comtypes.client
+
+        gen_dir = os.path.join(tempfile.gettempdir(), "vernifile_wpd_gen")
+        os.makedirs(gen_dir, exist_ok=True)
+        comtypes.client.gen_dir = gen_dir
+        from mtp import win_access
+        return win_access
+    except Exception:
+        return None
+
+
 def find_windows_mtp_devices():
     """
-    Detect connected Android/Huawei/HarmonyOS/iPhone MTP portable devices on Windows
-    via built-in Shell.Application Namespace(17) — zero drivers, 100% offline.
+    Detect connected Android/Huawei/HarmonyOS/iPhone MTP portable devices on Windows.
+    Prefers direct Windows WPD API (zero Explorer popups), falls back to Shell.Application.
     """
     if not sys.platform.startswith("win"):
         return []
+
+    # 1. Direct WPD API (mtp.win_access) — instant, works identically as Admin or standard user
+    win_access = _load_win_wpd_module()
+    if win_access is not None:
+        co_init = False
+        try:
+            import comtypes
+            comtypes.CoInitialize()
+            co_init = True
+            wpd_devs = win_access.get_portable_devices()
+            devices = []
+            for d in wpd_devs or []:
+                try:
+                    name = str(getattr(d, "name", "") or "").strip()
+                    desc = str(getattr(d, "description", "") or "").strip()
+                    dev_id = str(getattr(d, "devicename", "") or getattr(d, "serialnumber", "") or name or desc).strip()
+                    label = name or desc or "Телефон MTP"
+                    if desc and desc.lower() != label.lower() and desc.lower() not in label.lower():
+                        label = f"{label} ({desc})"
+                    devices.append({"name": label, "path": dev_id, "type": "WPD"})
+                finally:
+                    if hasattr(d, "close"):
+                        try:
+                            d.close()
+                        except Exception:
+                            pass
+            if devices:
+                return devices
+        except Exception:
+            pass
+        finally:
+            if co_init:
+                try:
+                    import comtypes
+                    comtypes.CoUninitialize()
+                except Exception:
+                    pass
+
     ps_script = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "$sh = New-Object -ComObject Shell.Application; "
@@ -3362,12 +3420,223 @@ class VerniFileV3App:
         self._record_found(out_dir, dest, ext.lstrip(".").upper(), fsize, cat)
         return fsize
 
+    def _run_win_wpd_mtp(self, src: dict, out_dir: str, stage_root: str, want_cats: set, seen: set):
+        """
+        Direct Windows WPD (PortableDeviceApi.dll) phone reader via mtp.win_access + comtypes.
+        Bypasses Windows Explorer CopyHere completely: ZERO 'Присоединенное к системе устройство не работает'
+        popups, works as Administrator or standard user, streams files directly over USB IStream!
+        Returns (handled: bool, scanned_bytes: int, completed_cleanly: bool).
+        """
+        win_access = _load_win_wpd_module()
+        if win_access is None:
+            return False, 0, False
+
+        import comtypes
+
+        mtp_name = src.get("mtp_name") or src.get("label") or "Телефон MTP"
+        mtp_path = src.get("mtp_path") or ""
+        scanned = 0
+        files_processed = 0
+        dirs_done = 0
+        completed_cleanly = False
+        dev = None
+        co_init = False
+
+        allowed_exts = set()
+        if "Фото" in want_cats:
+            allowed_exts |= IMAGE_EXTS
+        if "Видео" in want_cats:
+            allowed_exts |= VIDEO_EXTS
+        if "Документы" in want_cats:
+            allowed_exts |= DOC_EXTS
+        if "Архивы" in want_cats:
+            allowed_exts |= ARCHIVE_EXTS
+        if "Аудио" in want_cats:
+            allowed_exts |= AUDIO_EXTS
+
+        skip_dirs = {"obb", "code_cache", "shader_cache", "webview", "lib", "oat", "dex"}
+        media_dir_re = re.compile(
+            r"thumb|trash|cache|whatsapp|telegram|viber|dcim|pictures|movies|camera|huawei|download|documents|photo|video|gallery|screenshot|изображ|фото|видео|загрузк|документ|камера",
+            re.IGNORECASE,
+        )
+
+        try:
+            comtypes.CoInitialize()
+            co_init = True
+            self.root.after(0, self.status_var.set, f"Прямое WPD-подключение к телефону {mtp_name}...")
+
+            devs = win_access.get_portable_devices() or []
+            if not devs:
+                return False, 0, False
+
+            for d in devs:
+                d_id = str(getattr(d, "devicename", "") or getattr(d, "serialnumber", "") or "")
+                d_name = str(getattr(d, "name", "") or "")
+                d_desc = str(getattr(d, "description", "") or "")
+                if mtp_path and d_id and (d_id == mtp_path or d_id.lower() in mtp_path.lower()):
+                    dev = d
+                    break
+                if mtp_name and (d_name == mtp_name or (d_name and d_name in mtp_name) or (d_desc and d_desc in mtp_name)):
+                    dev = d
+                    break
+            if dev is None:
+                dev = devs[0]
+
+            # Close unused device handles
+            for d in devs:
+                if d is not dev and hasattr(d, "close"):
+                    try:
+                        d.close()
+                    except Exception:
+                        pass
+
+            root_content = dev.get_content()
+            if root_content is None:
+                return False, 0, False
+
+            top_children = root_content.get_children() if hasattr(root_content, "get_children") else []
+            if not top_children:
+                self.root.after(
+                    0,
+                    messagebox.showwarning,
+                    "Память телефона закрыта",
+                    f"Телефон «{mtp_name}» подключён, но не открыл доступ к памяти.\n\n"
+                    "1. Разблокируйте экран телефона.\n"
+                    "2. В шторке USB выберите «Передача файлов» (MTP).\n"
+                    "3. Нажмите «Начать восстановление» ещё раз.",
+                )
+                return True, 0, False
+
+            def is_wpd_dir(item, depth: int) -> bool:
+                if depth == 0:
+                    return True
+                ct = getattr(item, "content_type", None)
+                if ct in (0, 1):
+                    return True
+                ct_s = str(ct or "").lower()
+                if any(k in ct_s for k in ("folder", "functional", "storage", "device")):
+                    return True
+                if "file" in ct_s:
+                    return False
+                # Fallback check by name/size
+                return getattr(item, "size", 0) == 0 and hasattr(item, "get_children") and "." not in str(getattr(item, "name", ""))
+
+            def walk_wpd(node, rel_path: str, depth: int):
+                nonlocal scanned, files_processed, dirs_done
+                if depth > 14 or self.stop_flag.is_set():
+                    return
+                dirs_done += 1
+                if dirs_done == 1 or dirs_done % 2 == 0:
+                    self.root.after(
+                        0,
+                        self._update_progress,
+                        min(95.0, 5.0 + (files_processed % 90)),
+                        f"Телефон ({mtp_name}): папка {rel_path} · Сохранено: {self.found_count}",
+                    )
+                try:
+                    children = node.get_children() or []
+                except Exception:
+                    return
+
+                for item in children:
+                    if self.stop_flag.is_set():
+                        return
+                    while self.pause_event.is_set() and not self.stop_flag.is_set():
+                        time.sleep(0.25)
+
+                    iname = str(getattr(item, "name", "") or "").strip()
+                    if not iname:
+                        continue
+                    low = iname.lower()
+
+                    if is_wpd_dir(item, depth + 1):
+                        if low in skip_dirs:
+                            continue
+                        next_rel = f"{rel_path}/{iname}" if rel_path else iname
+                        walk_wpd(item, next_rel, depth + 1)
+                        continue
+
+                    ext = os.path.splitext(low)[1]
+                    is_special = ("thumbdata" in low) or low.startswith(".trashed-")
+                    want = False
+                    if is_special:
+                        want = True
+                    elif ext and ext in allowed_exts:
+                        want = True
+                    elif (not ext) and media_dir_re.search(rel_path):
+                        want = True
+                    if not want:
+                        continue
+
+                    fsize_est = int(getattr(item, "size", 0) or 0)
+                    if fsize_est > 0 and not self._check_dest_free_space(out_dir, fsize_est):
+                        self.stop_flag.set()
+                        return
+
+                    safe_tmp = re.sub(r'[<>:"/\\|?*]', "_", iname)[:80] or f"item_{files_processed}"
+                    tmp_path = os.path.join(stage_root, f"wpd_{files_processed}_{safe_tmp}")
+                    try:
+                        if hasattr(item, "download_file"):
+                            item.download_file(tmp_path)
+                        elif hasattr(item, "download"):
+                            item.download(tmp_path)
+                        else:
+                            continue
+                    except Exception:
+                        # Locked/system file on phone -> silently skip with ZERO popup dialogs!
+                        if os.path.exists(tmp_path):
+                            try:
+                                os.remove(tmp_path)
+                            except OSError:
+                                pass
+                        continue
+
+                    files_processed += 1
+                    if os.path.isfile(tmp_path):
+                        scanned += self._process_phone_file(
+                            tmp_path, iname, out_dir, want_cats, seen, move_file=True
+                        )
+                        if os.path.exists(tmp_path):
+                            try:
+                                os.remove(tmp_path)
+                            except OSError:
+                                pass
+
+                    if files_processed == 1 or files_processed % 3 == 0:
+                        self.root.after(
+                            0,
+                            self._update_progress,
+                            min(95.0, 5.0 + (files_processed % 90)),
+                            f"Телефон ({mtp_name}): обработано {files_processed} · Сохранено: {self.found_count} ({format_size(self.recovered_bytes)})",
+                        )
+
+            for st in top_children:
+                if self.stop_flag.is_set():
+                    break
+                st_name = str(getattr(st, "name", "") or "Память телефона")
+                walk_wpd(st, st_name, 0)
+
+            completed_cleanly = not self.stop_flag.is_set()
+            return True, scanned, completed_cleanly
+        except Exception:
+            return False, scanned, False
+        finally:
+            if dev is not None and hasattr(dev, "close"):
+                try:
+                    dev.close()
+                except Exception:
+                    pass
+            if co_init:
+                try:
+                    comtypes.CoUninitialize()
+                except Exception:
+                    pass
+
     def _win_mtp_worker(self, src: dict, out_dir: str, want_cats: set):
         """
         Native Windows MTP phone scanner (Huawei P50, Samsung, Xiaomi, Honor, Pixel, etc.)
-        Runs hidden STA PowerShell at Medium Integrity Level (matching Windows Explorer even
-        when VerniFile runs as Administrator!), reads UTF-8 JSON config, handles hidden Windows
-        extensions via localized Item.Type, and streams recovered files + .thumbdata caches live.
+        Primary: Direct Windows WPD API (mtp.win_access) — zero Explorer error popups, full USB speed!
+        Fallback: Medium-IL hidden STA PowerShell Shell.Application walker with FOF_NOERRORUI (1556).
         """
         scanned = 0
         seen = set()
@@ -3378,6 +3647,20 @@ class VerniFileV3App:
         os.makedirs(out_dir, exist_ok=True)
         stage_root = os.path.join(out_dir, f"_vernifile_mtp_{int(time.time())}")
         os.makedirs(stage_root, exist_ok=True)
+
+        # Try direct Windows WPD API first (eliminates Windows Explorer CopyHere error popups!)
+        try:
+            handled, wpd_scanned, wpd_done = self._run_win_wpd_mtp(src, out_dir, stage_root, want_cats, seen)
+            if handled:
+                scanned = wpd_scanned
+                completed_cleanly = wpd_done
+                shutil.rmtree(stage_root, ignore_errors=True)
+                self._write_report(out_dir, f"Телефон MTP (WPD): {mtp_name}", scanned, completed_cleanly)
+                self.root.after(0, self._finish_scan, scanned, completed_cleanly)
+                return
+        except Exception:
+            pass
+
         stop_file = os.path.join(stage_root, "_stop.flag")
         events_file = os.path.join(stage_root, "_events.log")
         cfg_file = os.path.join(stage_root, "_config.json")
@@ -3533,8 +3816,8 @@ function Walk-MtpFolder($folder, [string]$relPath, [int]$depth) {
                 continue
             }
             try {
-                # Flag 20 = FOF_SILENT (4) | FOF_NOCONFIRMATION (16) — universally supported by Windows 10/11 WPD
-                $slotNs.CopyHere($it, 20)
+                # Flag 1556 = FOF_SILENT (4) | FOF_NOCONFIRMATION (16) | FOF_NOCONFIRMMKDIR (512) | FOF_NOERRORUI (1024)
+                $slotNs.CopyHere($it, 1556)
             } catch {
                 Remove-Item -LiteralPath $slot -Recurse -Force
                 continue
