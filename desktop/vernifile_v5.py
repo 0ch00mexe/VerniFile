@@ -487,6 +487,245 @@ def spawn_wpd_worker_process(cfg_file: str):
     return subprocess.Popen(cmd, **kwargs)
 
 
+_WPD_RES_DEFAULT_CACHE = None
+_WPD_ISTREAM_READ_PROTO = None
+
+
+def _get_wpd_resource_default(win_access=None):
+    """Build or reuse WPD_RESOURCE_DEFAULT ({E81E79BE-34F0-41BF-B53F-F1A06AE87842}, pid=0)."""
+    global _WPD_RES_DEFAULT_CACHE
+    if _WPD_RES_DEFAULT_CACHE is not None:
+        return _WPD_RES_DEFAULT_CACHE
+    if win_access is not None:
+        existing = getattr(win_access, "WPD_RESOURCE_DEFAULT", None)
+        if existing is not None:
+            _WPD_RES_DEFAULT_CACHE = existing
+            return existing
+    try:
+        from comtypes import GUID
+        pkey_cls = None
+        try:
+            from comtypes.gen import PortableDeviceApiLib as _pda
+            pkey_cls = getattr(_pda, "_tagpropertykey", None)
+        except Exception:
+            pass
+        if pkey_cls is None:
+            try:
+                from comtypes.gen import PortableDeviceTypesLib as _pdt
+                pkey_cls = getattr(_pdt, "_tagpropertykey", None)
+            except Exception:
+                pass
+        if pkey_cls is not None:
+            key = pkey_cls()
+            key.fmtid = GUID("{E81E79BE-34F0-41BF-B53F-F1A06AE87842}")
+            key.pid = 0
+            _WPD_RES_DEFAULT_CACHE = key
+            return key
+    except Exception:
+        pass
+    return None
+
+
+def _get_istream_read_proto():
+    """Return cached Windows ctypes.WINFUNCTYPE for ISequentialStream::Read (COM vtable slot #3)."""
+    global _WPD_ISTREAM_READ_PROTO
+    if _WPD_ISTREAM_READ_PROTO is not None:
+        return _WPD_ISTREAM_READ_PROTO
+    if not sys.platform.startswith("win") or not hasattr(ctypes, "WINFUNCTYPE"):
+        return None
+    _WPD_ISTREAM_READ_PROTO = ctypes.WINFUNCTYPE(
+        ctypes.c_long,                  # HRESULT
+        ctypes.c_void_p,                # this (IStream*)
+        ctypes.c_void_p,                # void *pv
+        ctypes.c_ulong,                 # ULONG cb
+        ctypes.POINTER(ctypes.c_ulong), # ULONG *pcbRead
+    )
+    return _WPD_ISTREAM_READ_PROTO
+
+
+def _find_wpd_content_iface(obj):
+    """Find underlying IPortableDeviceContent COM interface (with .Transfer()) on a WPD device or item."""
+    if obj is None:
+        return None
+    try:
+        if callable(getattr(obj, "Transfer", None)):
+            return obj
+    except Exception:
+        pass
+    checked = set()
+    queue_objs = [obj]
+    for _depth in range(2):
+        next_objs = []
+        for cur in queue_objs:
+            if cur is None or id(cur) in checked:
+                continue
+            checked.add(id(cur))
+            # Check explicit common attribute names + __dict__ values
+            candidates = []
+            for attr in (
+                "content", "_content", "pdc", "_pdc", "device_content", "_device_content",
+                "dev", "_dev", "device", "_device", "parent", "_parent", "port_dev", "_port_dev",
+            ):
+                try:
+                    v = getattr(cur, attr, None)
+                    if v is not None:
+                        candidates.append(v)
+                except Exception:
+                    pass
+            try:
+                for v in vars(cur).values():
+                    if v is not None:
+                        candidates.append(v)
+            except Exception:
+                pass
+            for sub in candidates:
+                try:
+                    if callable(getattr(sub, "Transfer", None)):
+                        return sub
+                except Exception:
+                    pass
+                try:
+                    c_fn = getattr(sub, "Content", None)
+                    if callable(c_fn):
+                        c_obj = c_fn()
+                        if callable(getattr(c_obj, "Transfer", None)):
+                            return c_obj
+                except Exception:
+                    pass
+                next_objs.append(sub)
+        queue_objs = next_objs
+    return None
+
+
+def _find_wpd_object_id(item) -> str:
+    """Extract the WPD object ID string (e.g. 'o1A2') from a PortableDeviceContent wrapper."""
+    if item is None:
+        return ""
+    for attr in ("object_id", "_object_id", "objectID", "_objectID", "obj_id", "_obj_id", "id", "_id"):
+        try:
+            val = getattr(item, attr, None)
+            if isinstance(val, str) and val and "/" not in val and "\\" not in val:
+                return val
+        except Exception:
+            pass
+    return ""
+
+
+def _wpd_fast_download_stream(
+    content_iface,
+    obj_id: str,
+    dest_path: str,
+    expected_size: int = 0,
+    win_access=None,
+    should_stop_fn=None,
+) -> tuple:
+    """
+    Download a WPD file directly via IPortableDeviceResources::GetStream + raw C
+    ISequentialStream::Read (COM vtable slot #3) into a reusable 256KB-1MB buffer.
+    Bypasses comtypes RemoteRead Python-list marshaling (~100x faster, ~30-50 MB/s),
+    streams directly to disk with live flushing, and enforces EOF + runaway-size guards.
+    Returns (used_fast: bool, bytes_written: int, err: str).
+    """
+    read_proto = _get_istream_read_proto()
+    key = _get_wpd_resource_default(win_access)
+    if read_proto is None or key is None or content_iface is None or not obj_id:
+        return False, 0, "fast_unavailable"
+
+    resources = None
+    stream_obj = None
+    total_written = 0
+    try:
+        resources = content_iface.Transfer()
+        if resources is None:
+            return False, 0, "transfer_none"
+
+        res = None
+        last_gs_err = None
+        for key_arg in (key, ctypes.byref(key)):
+            try:
+                res = resources.GetStream(obj_id, key_arg, 0, ctypes.c_ulong(0))
+                break
+            except Exception as exc:
+                last_gs_err = exc
+        if res is None:
+            return False, 0, f"GetStream: {type(last_gs_err).__name__}: {last_gs_err}"[:120]
+
+        opt_buf = 262144
+        if isinstance(res, tuple):
+            for elem in res:
+                if isinstance(elem, int):
+                    opt_buf = int(elem)
+                elif isinstance(elem, ctypes.c_ulong):
+                    opt_buf = int(elem.value)
+                elif elem is not None:
+                    stream_obj = elem
+        else:
+            stream_obj = res
+
+        if stream_obj is None:
+            return False, 0, "stream_none"
+
+        raw_ptr = ctypes.cast(stream_obj, ctypes.c_void_p)
+        if not raw_ptr.value:
+            return False, 0, "stream_null"
+
+        vtable_ptr = ctypes.cast(raw_ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        read_addr = vtable_ptr[3]  # ISequentialStream::Read
+        if not read_addr:
+            return False, 0, "vtable_read_null"
+
+        read_fn = read_proto(read_addr)
+        chunk_size = max(65536, min(1024 * 1024, opt_buf if opt_buf > 0 else 262144))
+        buf = ctypes.create_string_buffer(chunk_size)
+        buf_view = memoryview(buf)
+        max_allowed = (
+            max(expected_size + 8 * 1024 * 1024, int(expected_size * 1.35))
+            if expected_size > 0
+            else 0
+        )
+
+        since_flush = 0
+        with open(dest_path, "wb", buffering=256 * 1024) as wf:
+            while True:
+                if should_stop_fn is not None and should_stop_fn():
+                    break
+                cb_read = ctypes.c_ulong(0)
+                hr = read_fn(raw_ptr, buf, chunk_size, ctypes.byref(cb_read))
+                if hr < 0:
+                    return True, total_written, f"IStream::Read HRESULT=0x{hr & 0xFFFFFFFF:08X}"
+                n = int(cb_read.value)
+                if n == 0:
+                    break
+                if n > chunk_size:
+                    n = chunk_size
+                wf.write(buf_view[:n])
+                total_written += n
+                since_flush += n
+                if since_flush >= 512 * 1024:
+                    wf.flush()
+                    since_flush = 0
+                if max_allowed > 0 and total_written > max_allowed:
+                    return True, total_written, f"runaway_stream:{total_written}"
+                if hr == 1:  # S_FALSE = EOF reached cleanly
+                    break
+            wf.flush()
+
+        return True, total_written, ""
+    except Exception as exc:
+        return (total_written > 0), total_written, f"{type(exc).__name__}: {exc}"[:140]
+    finally:
+        if stream_obj is not None:
+            try:
+                del stream_obj
+            except Exception:
+                pass
+        if resources is not None:
+            try:
+                del resources
+            except Exception:
+                pass
+
+
 def _load_win_wpd_module():
     """
     Load native Windows Portable Devices (WPD / PortableDeviceApi.dll) backend via mtp + comtypes.
@@ -5354,7 +5593,7 @@ class VerniFileV5App:
         wpd_ever_worked = False
         wpd_available = True
         wpd_run_idx = 0
-        wpd_files_processed = 0
+        wpd_files_processed = max(0, self.found_count)
         wpd_dirs_done = 0
         recent_zero_byte_stalls = []
         wpd_stop_reason = ""
@@ -5416,6 +5655,7 @@ class VerniFileV5App:
             active_try_key = ""
             active_try_name = ""
             active_try_size = 0
+            active_try_fast = False
             active_tmp_path = ""
             file_start_ts = 0.0
             file_last_grow_ts = 0.0
@@ -5571,6 +5811,7 @@ class VerniFileV5App:
                             active_try_key = str(ev.get("key") or "")
                             active_try_name = str(ev.get("name") or os.path.basename(active_try_key))
                             active_try_size = int(ev.get("size") or 0)
+                            active_try_fast = bool(ev.get("fast", False))
                             active_tmp_path = str(ev.get("tmp") or "")
                             file_start_ts = now
                             file_last_grow_ts = now
@@ -5586,12 +5827,18 @@ class VerniFileV5App:
                                 break
                             if (now - last_ui_ts) >= 0.25 or active_try_size >= 4 * 1024 * 1024 or wpd_files_processed == 0:
                                 sz_txt = f" ({format_size(active_try_size)})" if active_try_size > 0 else ""
+                                checked_disp = max(wpd_files_processed, self.found_count)
                                 self._ui_post(
                                     self._update_progress,
                                     _wpd_pct(),
-                                    f"Телефон ({mtp_name}): {active_try_name}{sz_txt} · Проверено: {wpd_files_processed} · Сохранено: {self.found_count}",
+                                    f"Телефон ({mtp_name}): {active_try_name}{sz_txt} · Проверено: {checked_disp} · Сохранено: {self.found_count}",
                                 )
                                 last_ui_ts = now
+                        elif etype == "MODE_FALLBACK":
+                            active_try_fast = False
+                            err_fb = str(ev.get("err") or "")
+                            if err_fb and not _WPD_LAST_ERROR:
+                                _WPD_LAST_ERROR = f"fast_stream_fallback: {err_fb}"
                         elif etype == "FILE":
                             staged_path = str(ev.get("tmp") or "")
                             rel_dir = str(ev.get("rel") or last_dir)
@@ -5699,25 +5946,37 @@ class VerniFileV5App:
                                     sz_info = f" ({format_size(active_try_size)} · {el_sec}с)"
                                 else:
                                     sz_info = f" ({el_sec}с)"
+                                checked_disp = max(wpd_files_processed, self.found_count)
                                 self._ui_post(
                                     self._update_progress,
                                     _wpd_pct(),
-                                    f"Телефон ({mtp_name}): {active_try_name}{sz_info} · Проверено: {wpd_files_processed} · Сохранено: {self.found_count}",
+                                    f"Телефон ({mtp_name}): {active_try_name}{sz_info} · Проверено: {checked_disp} · Сохранено: {self.found_count}",
                                 )
                                 last_ui_ts = now
 
                             if file_last_bytes > 0:
-                                no_grow_limit = 22.0
-                            elif active_try_size > 0:
-                                no_grow_limit = max(25.0, min(90.0, (active_try_size / (3 * 1024 * 1024)) + 25.0))
-                            else:
                                 no_grow_limit = 30.0
+                            elif active_try_fast:
+                                # Direct C IStream writes live to disk immediately
+                                no_grow_limit = 35.0
+                            elif active_try_size > 0:
+                                # Fallback download_file may buffer in RAM at ~80-200 KB/s before flushing
+                                no_grow_limit = max(90.0, min(300.0, (active_try_size / (50 * 1024)) + 60.0))
+                            else:
+                                no_grow_limit = 90.0
 
-                            wall_limit = (
-                                max(35.0, min(600.0, (active_try_size / (200 * 1024)) + 30.0))
-                                if active_try_size > 0
-                                else 120.0
-                            )
+                            if active_try_fast:
+                                wall_limit = (
+                                    max(45.0, min(600.0, (active_try_size / (200 * 1024)) + 35.0))
+                                    if active_try_size > 0
+                                    else 150.0
+                                )
+                            else:
+                                wall_limit = (
+                                    max(120.0, min(900.0, (active_try_size / (40 * 1024)) + 90.0))
+                                    if active_try_size > 0
+                                    else 240.0
+                                )
 
                             if (now - file_last_grow_ts) >= no_grow_limit:
                                 stall_reason = "no_progress"
@@ -6768,7 +7027,14 @@ def _run_cli_wpd_worker(cfg_file: str) -> int:
 
         os.makedirs(stage_root, exist_ok=True)
         dev_label = str(safe_attr(dev, "name", "") or target_name or "WPD")
-        emit({"t": "WPD_READY", "dev": dev_label, "storages": len(top_children)})
+        dev_content_iface = _find_wpd_content_iface(dev)
+        fast_stream_disabled = False
+        emit({
+            "t": "WPD_READY",
+            "dev": dev_label,
+            "storages": len(top_children),
+            "fast_iface": bool(dev_content_iface is not None),
+        })
 
         dirs_done = 0
         items_seen = 0
@@ -6779,7 +7045,7 @@ def _run_cli_wpd_worker(cfg_file: str) -> int:
         last_hb_ts = time.monotonic()
 
         def walk_wpd(node, rel_path: str, depth: int, allow_cache: bool = True):
-            nonlocal dirs_done, items_seen, files_downloaded, dl_seq, consecutive_errors, disconnected, last_hb_ts
+            nonlocal dirs_done, items_seen, files_downloaded, dl_seq, consecutive_errors, disconnected, last_hb_ts, fast_stream_disabled
             if depth > 14 or should_stop() or disconnected:
                 return
             wait_if_paused()
@@ -6885,18 +7151,57 @@ def _run_cli_wpd_worker(cfg_file: str) -> int:
                 dl_seq += 1
                 safe_tmp = re.sub(r'[<>:"/\\|?*]', "_", iname)[:80] or f"item_{dl_seq}"
                 tmp_path = os.path.join(stage_root, f"wpd_{dl_seq}_{safe_tmp}")
-                emit({"t": "TRY", "key": item_key, "name": iname, "size": fsize_est, "tmp": tmp_path})
+
+                item_content_iface = None if fast_stream_disabled else (_find_wpd_content_iface(item) or dev_content_iface)
+                item_obj_id = "" if fast_stream_disabled else _find_wpd_object_id(item)
+                use_fast_try = bool(
+                    (not fast_stream_disabled)
+                    and sys.platform.startswith("win")
+                    and item_content_iface is not None
+                    and item_obj_id
+                )
+                emit({
+                    "t": "TRY",
+                    "key": item_key,
+                    "name": iname,
+                    "size": fsize_est,
+                    "tmp": tmp_path,
+                    "fast": use_fast_try,
+                })
 
                 dl_err = ""
-                try:
-                    dl_fn = safe_attr(item, "download_file", None)
-                    if not callable(dl_fn):
-                        dl_fn = safe_attr(item, "download", None)
-                    if not callable(dl_fn):
-                        continue
-                    dl_fn(tmp_path)
-                except Exception as exc:
-                    dl_err = f"{type(exc).__name__}: {exc}"[:160]
+                fast_handled = False
+                if use_fast_try:
+                    used_fast, written_b, fast_err = _wpd_fast_download_stream(
+                        item_content_iface,
+                        item_obj_id,
+                        tmp_path,
+                        expected_size=fsize_est,
+                        win_access=win_access,
+                        should_stop_fn=should_stop,
+                    )
+                    if used_fast and not fast_err and written_b > 0:
+                        fast_handled = True
+                    elif used_fast and fast_err:
+                        # Stream opened and failed mid-transfer (e.g. runaway or USB read error)
+                        fast_handled = True
+                        dl_err = fast_err
+                    else:
+                        # Fast-path setup not supported on this wrapper/driver — fall back seamlessly
+                        if fast_err in ("fast_unavailable", "transfer_none", "stream_none", "vtable_read_null"):
+                            fast_stream_disabled = True
+                        emit({"t": "MODE_FALLBACK", "err": fast_err})
+
+                if not fast_handled:
+                    try:
+                        dl_fn = safe_attr(item, "download_file", None)
+                        if not callable(dl_fn):
+                            dl_fn = safe_attr(item, "download", None)
+                        if not callable(dl_fn):
+                            continue
+                        dl_fn(tmp_path)
+                    except Exception as exc:
+                        dl_err = f"{type(exc).__name__}: {exc}"[:160]
 
                 if dl_err or (not os.path.isfile(tmp_path)) or os.path.getsize(tmp_path) == 0:
                     if os.path.exists(tmp_path):
@@ -7077,9 +7382,12 @@ def _run_cli_wpd_self_check(out_file: str = "") -> int:
                 pdc_cls is not None
                 and (hasattr(pdc_cls, "download_file") or hasattr(pdc_cls, "download"))
             )
+            has_fast_key = _get_wpd_resource_default(mod) is not None
+            has_fast_proto = _get_istream_read_proto() is not None
             lines.append(
                 f"WPD_OK: devices={n_devs} has_PortableDevice={pd_cls is not None} "
-                f"has_PortableDeviceContent={pdc_cls is not None} has_download={has_dl}"
+                f"has_PortableDeviceContent={pdc_cls is not None} has_download={has_dl} "
+                f"fast_key={has_fast_key} fast_proto={has_fast_proto}"
             )
             ok = True
         except Exception as exc:
