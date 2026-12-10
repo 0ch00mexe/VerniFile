@@ -7,10 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Версия релиза (например v8.0.0) — сразу появится в разделе Releases'
+        description: 'Версия релиза (например v8.0.1) — сразу появится в разделе Releases'
         required: true
-        default: 'v8.0.0'
+        default: 'v8.0.1'
         type: string
+      include_macos:
+        description: 'Собрать также версию для macOS (часто долго ждёт свободный Mac-раннер GitHub)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -176,7 +181,11 @@ jobs:
           path: dist/Lazarus_v8_Linux
 
   build-macos:
-    runs-on: macos-latest
+    if: ${{ github.event_name == 'push' || inputs.include_macos }}
+    runs-on: macos-14
+    continue-on-error: true
+    outputs:
+      built: ${{ steps.mark_built.outputs.built }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -192,6 +201,8 @@ jobs:
         with:
           name: Lazarus_v8_macOS
           path: dist/Lazarus_v8_macOS.zip
+      - id: mark_built
+        run: echo "built=true" >> "$GITHUB_OUTPUT"
 
   publish-windows-linux:
     needs: [build-windows, build-linux]
@@ -217,6 +228,7 @@ jobs:
 
   publish-macos:
     needs: [publish-windows-linux, build-macos]
+    if: ${{ needs.build-macos.outputs.built == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

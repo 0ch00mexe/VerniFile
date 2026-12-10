@@ -5817,7 +5817,9 @@ class VerniFileV5App:
             for r_path, r_folder, r_fn, r_sz, r_bucket in existing_rows:
                 self._ui_post(self._add_row, r_path, r_folder, r_fn, r_sz, r_bucket)
 
-        blocked_items = set(resume_cp.get("blocked_items", [])) if resume_cp else set()
+        raw_blocked = set(resume_cp.get("blocked_items", [])) if resume_cp else set()
+        # Only keep individual file paths (with extension) in blocked_items — never block whole folders!
+        blocked_items = {b for b in raw_blocked if os.path.splitext(os.path.basename(b))[1]}
         completed_dirs = set(resume_cp.get("done_dirs", [])) if resume_cp else set()
         completed_files = set(resume_cp.get("done_files", [])) if resume_cp else set()
         cp_lock = threading.Lock()
@@ -5870,6 +5872,7 @@ class VerniFileV5App:
         wpd_soft_resets = 0
         wpd_ever_worked = False
         wpd_available = True
+        wpd_retried_without_done_dirs = False
         wpd_run_idx = 0
         wpd_files_processed = max(0, self.found_count)
         wpd_dirs_done = 0
@@ -5936,6 +5939,7 @@ class VerniFileV5App:
 
             read_pos = 0
             done_signal = False
+            wpd_done_info = None
             wpd_import_failed = False
             wpd_not_found = False
             wpd_empty = False
@@ -6051,7 +6055,7 @@ class VerniFileV5App:
                             done_signal = True
                             break
                         elif etype == "WPD_DONE":
-                            completed_cleanly = not self.stop_flag.is_set()
+                            wpd_done_info = ev
                             done_signal = True
                             break
                         elif etype == "DIR":
@@ -6207,7 +6211,7 @@ class VerniFileV5App:
                                     elif et == "WPD_ROTATE":
                                         wpd_rotate_run = True
                                     elif et == "WPD_DONE":
-                                        completed_cleanly = not self.stop_flag.is_set()
+                                        wpd_done_info = ev
                             except OSError:
                                 pass
                             done_signal = True
@@ -6303,6 +6307,38 @@ class VerniFileV5App:
                 self._write_report(out_dir, f"Телефон MTP (WPD): {mtp_name}", scanned, False)
                 self._ui_post(self._finish_scan, scanned, False)
                 return
+
+            if wpd_done_info is not None and not self.stop_flag.is_set():
+                d_dirs = int(wpd_done_info.get("dirs") or 0)
+                d_seen = int(wpd_done_info.get("seen") or 0)
+                d_skip_dirs = int(wpd_done_info.get("skipped_dirs") or 0)
+                d_root_dirs = int(wpd_done_info.get("root_dirs") or 0)
+                if d_root_dirs == 0 and d_dirs == 0 and d_seen == 0:
+                    # Storage enumerated 0 folders (locked screen / USB Charging Only / MTP init glitch)
+                    wpd_empty = True
+                    completed_cleanly = False
+                elif (
+                    d_dirs == 0
+                    and d_seen == 0
+                    and d_skip_dirs > 0
+                    and (completed_dirs or blocked_items)
+                    and not wpd_retried_without_done_dirs
+                ):
+                    # Stale checkpoint skipped all folders — clear done_dirs & verify everything cleanly!
+                    # Already-recovered files on disk are still skipped instantly via existing_ns (0 duplicates).
+                    wpd_retried_without_done_dirs = True
+                    completed_dirs.clear()
+                    blocked_items = {b for b in blocked_items if os.path.splitext(os.path.basename(b))[1]}
+                    completed_cleanly = False
+                    _save_mtp_cp()
+                    self._ui_post(
+                        self.status_var.set,
+                        f"Телефон ({mtp_name}): проверка всех папок телефона (уже сохранённые файлы пропускаются)...",
+                    )
+                    _sleep_interruptible(0.8)
+                    continue
+                else:
+                    completed_cleanly = True
 
             if completed_cleanly:
                 self._clear_checkpoint(out_dir)
@@ -6406,16 +6442,14 @@ class VerniFileV5App:
                         if _win_soft_reset_wpd_device(mtp_name):
                             _sleep_interruptible(3.5)
                             continue
-                    if last_dir and last_dir.count("/") >= 2:
-                        blocked_items.add(last_dir)
                     _save_mtp_cp()
                     short_dir = os.path.basename(last_dir) if last_dir else "папка"
                     self._ui_post(
                         self._update_progress,
                         _wpd_pct(),
-                        f"Телефон ({mtp_name}): пропуск зависшей папки «{short_dir}» · продолжаю...",
+                        f"Телефон ({mtp_name}): повторный вход в «{short_dir}» после сброса сеанса...",
                     )
-                    _sleep_interruptible(1.2)
+                    _sleep_interruptible(2.0)
                     continue
 
             if wpd_disconnected or (wpd_not_found and (wpd_ever_worked or self.found_count > 0)):
@@ -6675,6 +6709,7 @@ function Walk-MtpFolder($folder, [string]$relPath, [int]$depth, [bool]$allowCach
     if (-not $script:disconnected -and -not (Test-Path $StopFile)) { Emit-Event ("DONE_DIR|" + $relPath) }
 }
 
+$script:rootDirsTotal = 0
 foreach ($st in $storages) {
     if ($script:disconnected -or (Test-Path $StopFile)) { break }
     $stName = [string]$st.Name
@@ -6687,6 +6722,7 @@ foreach ($st in $storages) {
         $nm = [string]$it.Name
         if ($nm -and $it.IsFolder) { $rootMap[$nm.ToLower()] = $it; $rootDirs += $it }
     }
+    $script:rootDirsTotal += $rootDirs.Count
 
     $msgPkgs = @(); $otherPkgs = @()
     if ($rootMap.ContainsKey('android') -and ($ZoneMessengers -or $ZoneOtherAndroid -or $ZoneCamera)) {
@@ -6754,7 +6790,11 @@ foreach ($st in $storages) {
     }
 }
 if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
-    Emit-Event ("MTP_DONE|" + $script:dirsDone + "|" + $script:seenFiles + "|" + $script:copiedFiles)
+    if ($script:rootDirsTotal -eq 0 -and $script:dirsDone -eq 0) {
+        Emit-Event "MTP_EMPTY"
+    } else {
+        Emit-Event ("MTP_DONE|" + $script:dirsDone + "|" + $script:seenFiles + "|" + $script:copiedFiles)
+    }
 }
 '''
 
@@ -7390,51 +7430,67 @@ def _run_cli_wpd_worker(cfg_file: str) -> int:
         })
 
         dirs_done = 0
+        skipped_done_dirs = 0
+        root_dirs_total = 0
         items_seen = 0
         files_downloaded = 0
         dl_seq = 0
         consecutive_errors = 0
+        had_dir_errors = False
         disconnected = False
         rotate_requested = False
         session_start_ts = time.monotonic()
         last_hb_ts = session_start_ts
 
-        def walk_wpd(node, rel_path: str, depth: int, allow_cache: bool = True):
-            nonlocal dirs_done, items_seen, files_downloaded, dl_seq, consecutive_errors, disconnected, rotate_requested, last_hb_ts, fast_stream_disabled
+        def walk_wpd(node, rel_path: str, depth: int, allow_cache: bool = True) -> bool:
+            nonlocal dirs_done, skipped_done_dirs, items_seen, files_downloaded, dl_seq, consecutive_errors, had_dir_errors, disconnected, rotate_requested, last_hb_ts, fast_stream_disabled
             if depth > 14 or should_stop() or disconnected or rotate_requested:
-                return
+                return False
             wait_if_paused()
             if should_stop() or rotate_requested:
-                return
+                return False
             rel_low = rel_path.lower()
             if rel_low in done_dirs_low or rel_low in skip_low:
-                return
+                skipped_done_dirs += 1
+                return True
 
             dirs_done += 1
             emit({"t": "DIR", "rel": rel_path})
             last_hb_ts = time.monotonic()
 
-            try:
-                children = extract_children(node, raise_on_err=True)
-            except Exception as exc:
+            children = None
+            last_list_exc = None
+            for list_try in range(2):
+                try:
+                    children = extract_children(node, raise_on_err=True)
+                    last_list_exc = None
+                    break
+                except Exception as exc:
+                    last_list_exc = exc
+                    if list_try == 0 and not should_stop():
+                        time.sleep(0.6)
+            if last_list_exc is not None:
+                had_dir_errors = True
                 consecutive_errors += 1
-                if consecutive_errors >= 12:
+                if consecutive_errors >= 6:
                     disconnected = True
-                    emit({"t": "WPD_DISCONNECTED", "err": f"list_dir: {type(exc).__name__}"})
-                return
+                    emit({"t": "WPD_DISCONNECTED", "err": f"list_dir: {type(last_list_exc).__name__}"})
+                return False
             consecutive_errors = 0
 
             if not children:
-                if not disconnected and not should_stop():
+                # Never permanently mark top-level media folders (DCIM, Camera, Pictures, etc.) as done
+                # on an empty listing — Huawei MTP can transiently return [] when busy or waking up.
+                if depth >= 3 and not disconnected and not should_stop():
                     done_dirs_low.add(rel_low)
                     emit({"t": "DONE_DIR", "rel": rel_path})
-                return
+                return True
 
             file_items = []
             dir_items = []
             for idx_c, item in enumerate(children):
                 if should_stop() or disconnected:
-                    return
+                    return False
                 if idx_c > 0 and idx_c % 50 == 0:
                     now_c = time.monotonic()
                     if (now_c - last_hb_ts) >= 1.5:
@@ -7457,10 +7513,10 @@ def _run_cli_wpd_worker(cfg_file: str) -> int:
 
             for iname, item in file_items:
                 if should_stop() or disconnected or rotate_requested:
-                    return
+                    return False
                 wait_if_paused()
                 if should_stop() or rotate_requested:
-                    return
+                    return False
 
                 items_seen += 1
                 now_f = time.monotonic()
@@ -7570,7 +7626,7 @@ def _run_cli_wpd_worker(cfg_file: str) -> int:
                     if consecutive_errors >= 25:
                         disconnected = True
                         emit({"t": "WPD_DISCONNECTED", "err": "25 consecutive download failures"})
-                        return
+                        return False
                     continue
 
                 consecutive_errors = 0
@@ -7603,31 +7659,43 @@ def _run_cli_wpd_worker(cfg_file: str) -> int:
                 ):
                     rotate_requested = True
                     emit({"t": "WPD_ROTATE", "files": files_downloaded, "sec": round(session_elapsed, 1)})
-                    return
+                    return False
 
+            sub_all_ok = True
             for iname, item in dir_items:
                 if should_stop() or disconnected or rotate_requested:
-                    return
+                    return False
                 next_rel = f"{rel_path}/{iname}" if rel_path else iname
-                walk_wpd(item, next_rel, depth + 1, allow_cache=allow_cache)
+                if not walk_wpd(item, next_rel, depth + 1, allow_cache=allow_cache):
+                    sub_all_ok = False
 
-            if not should_stop() and not disconnected and not rotate_requested:
+            if sub_all_ok and not should_stop() and not disconnected and not rotate_requested:
                 done_dirs_low.add(rel_low)
                 emit({"t": "DONE_DIR", "rel": rel_path})
+            return sub_all_ok
 
         for st in top_children:
             if should_stop() or disconnected or rotate_requested:
                 break
             st_name = str(safe_attr(st, "name", "") or "Память телефона")
             emit({"t": "HB", "seen": items_seen, "rel": st_name})
-            try:
-                root_entries = extract_children(st, raise_on_err=True)
-            except Exception as exc:
-                consecutive_errors += 1
-                if consecutive_errors >= 5:
-                    disconnected = True
-                    emit({"t": "WPD_DISCONNECTED", "err": f"storage_root: {type(exc).__name__}"})
-                continue
+            root_entries = []
+            st_exc = None
+            for st_try in range(2):
+                try:
+                    root_entries = extract_children(st, raise_on_err=True)
+                    st_exc = None
+                    if root_entries:
+                        break
+                except Exception as exc:
+                    st_exc = exc
+                if st_try == 0 and not should_stop():
+                    time.sleep(0.8)
+            if st_exc is not None:
+                had_dir_errors = True
+                disconnected = True
+                emit({"t": "WPD_DISCONNECTED", "err": f"storage_root: {type(st_exc).__name__}"})
+                break
 
             root_map = {}
             root_dirs = []
@@ -7636,6 +7704,7 @@ def _run_cli_wpd_worker(cfg_file: str) -> int:
                 if nm and is_wpd_dir(it, 1):
                     root_map[nm.lower()] = (nm, it)
                     root_dirs.append((nm, it))
+            root_dirs_total += len(root_dirs)
 
             messenger_pkgs = []
             other_android_pkgs = []
@@ -7706,7 +7775,19 @@ def _run_cli_wpd_worker(cfg_file: str) -> int:
                     walk_wpd(pkg_it, prel, 3, allow_cache=False)
 
         if not should_stop() and not disconnected and not rotate_requested:
-            emit({"t": "WPD_DONE", "dirs": dirs_done, "seen": items_seen, "files": files_downloaded})
+            if root_dirs_total == 0:
+                emit({"t": "WPD_EMPTY", "err": "storage root returned 0 folders (locked or MTP not ready)"})
+            elif had_dir_errors:
+                emit({"t": "WPD_DISCONNECTED", "err": "one or more folders failed to enumerate"})
+            else:
+                emit({
+                    "t": "WPD_DONE",
+                    "dirs": dirs_done,
+                    "seen": items_seen,
+                    "files": files_downloaded,
+                    "skipped_dirs": skipped_done_dirs,
+                    "root_dirs": root_dirs_total,
+                })
         return 0
     except Exception as exc:
         emit({"t": "WPD_ERROR", "err": f"{type(exc).__name__}: {exc}"[:200]})
