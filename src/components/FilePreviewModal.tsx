@@ -93,63 +93,62 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
       aria-labelledby="preview-modal-title"
     >
       <div
-        className="w-full max-w-3xl bg-[#111827] border border-slate-800 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh]"
+        className="w-full max-w-3xl c33-card overflow-hidden flex flex-col max-h-[88vh]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between gap-4 px-6 py-4 border-b border-slate-800">
+        {/* Terminal title bar */}
+        <div className="flex items-center justify-between gap-4 px-5 py-3 bg-[var(--text-heading)] text-[var(--bg-main)]">
           <div className="min-w-0">
             <h3
               id="preview-modal-title"
-              className="text-base font-semibold text-slate-100 truncate"
+              className="text-sm font-bold truncate uppercase"
             >
-              {file.name}
+              INSPECT // {file.name}
             </h3>
-            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
-              <span className="font-sans text-slate-300">{file.folderPath}/</span>
-              <span aria-hidden="true">·</span>
-              <span>{file.extension.toUpperCase()}</span>
-              <span aria-hidden="true">·</span>
-              <span>{formatBytes(file.size)}</span>
-              <span aria-hidden="true">·</span>
-              <span
-                className={`inline-flex items-center gap-1 font-sans font-medium ${
-                  file.integrity === 'intact' ? 'text-emerald-400' : 'text-amber-400'
-                }`}
-              >
-                {file.integrity === 'intact' ? (
-                  <>
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    Целый
-                  </>
-                ) : (
-                  <>
-                    <AlertTriangle className="w-3.5 h-3.5" />
-                    Частичный
-                  </>
-                )}
-              </span>
-            </div>
           </div>
-
           <button
             type="button"
             onClick={onClose}
-            className="p-2 text-slate-400 hover:text-slate-100 hover:bg-slate-800 rounded-lg transition-colors focus-visible:outline-2 focus-visible:outline-blue-500"
+            className="p-1 hover:opacity-70 transition-opacity cursor-pointer"
             aria-label="Закрыть предпросмотр"
           >
-            <X className="w-5 h-5" />
+            <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="flex items-center justify-between px-6 py-2.5 bg-slate-900/70 border-b border-slate-800">
-          <div className="inline-flex items-center gap-1 p-1 bg-[#0B1120] border border-slate-800 rounded-lg">
+        {/* Metadata bar */}
+        <div className="px-5 py-3 border-b border-dashed border-[var(--border-light)] flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)] tabular-nums">
+          <span className="text-[var(--text-heading)] font-bold">{file.folderPath}/</span>
+          <span aria-hidden="true">·</span>
+          <span>{file.extension.toUpperCase()}</span>
+          <span aria-hidden="true">·</span>
+          <span>{formatBytes(file.size)}</span>
+          <span aria-hidden="true">·</span>
+          <span className="inline-flex items-center gap-1 font-bold text-[var(--text-heading)]">
+            {file.integrity === 'intact' ? (
+              <>
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                ЦЕЛЫЙ
+              </>
+            ) : (
+              <>
+                <AlertTriangle className="w-3.5 h-3.5" />
+                ЧАСТИЧНЫЙ
+              </>
+            )}
+          </span>
+        </div>
+
+        {/* Tabs & download */}
+        <div className="flex items-center justify-between px-5 py-2.5 bg-[var(--bg-surface-elevated)] border-b border-[var(--text-heading)]">
+          <div className="inline-flex border border-[var(--text-heading)] bg-[var(--bg-main)]">
             <button
               type="button"
               onClick={() => setViewTab('preview')}
-              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              className={`px-3.5 py-1.5 text-xs font-bold uppercase whitespace-nowrap shrink-0 cursor-pointer ${
                 viewTab === 'preview'
-                  ? 'bg-slate-800 text-slate-100'
-                  : 'text-slate-400 hover:text-slate-200'
+                  ? 'bg-[var(--text-heading)] text-[var(--bg-main)]'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-heading)]'
               }`}
             >
               Предпросмотр
@@ -157,63 +156,63 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
             <button
               type="button"
               onClick={() => setViewTab('hex')}
-              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              className={`px-3.5 py-1.5 text-xs font-bold uppercase border-l border-[var(--text-heading)] whitespace-nowrap shrink-0 cursor-pointer ${
                 viewTab === 'hex'
-                  ? 'bg-slate-800 text-slate-100'
-                  : 'text-slate-400 hover:text-slate-200'
+                  ? 'bg-[var(--text-heading)] text-[var(--bg-main)]'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-heading)]'
               }`}
             >
-              Байты (Hex)
+              Hex-дамп
             </button>
           </div>
 
           <button
             type="button"
             onClick={() => onDownload(file)}
-            className="inline-flex items-center gap-2 px-4 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-500"
+            className="c33-btn-primary inline-flex items-center gap-2 px-4 py-1.5 text-xs uppercase whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
-            Сохранить файл
+            Сохранить
           </button>
         </div>
 
-        <div className="flex-1 overflow-auto p-6 bg-[#0B1120]">
+        <div className="flex-1 overflow-auto p-5 bg-[var(--bg-main)]">
           {viewTab === 'hex' ? (
-            <div className="bg-[#070B14] border border-slate-800 text-slate-200 rounded-lg p-4 font-mono text-xs leading-6 overflow-x-auto">
+            <div className="bg-[var(--bg-surface-elevated)] border border-[var(--border-light)] text-[var(--text-heading)] p-4 text-xs leading-6 overflow-x-auto">
               {hexLines.map((line, idx) => (
                 <div key={idx} className="whitespace-pre">
                   {line}
                 </div>
               ))}
               {file.data.length > 512 && (
-                <div className="mt-3 pt-2 border-t border-slate-800 text-slate-400">
+                <div className="mt-3 pt-2 border-t border-dashed border-[var(--border-light)] text-[var(--text-muted)]">
                   Показаны первые 512 байт из {formatBytes(file.size)}.
                 </div>
               )}
             </div>
           ) : isImage && blobUrl ? (
-            <div className="flex items-center justify-center bg-[#111827] border border-slate-800 rounded-lg p-6 min-h-[260px]">
+            <div className="flex items-center justify-center bg-[var(--bg-surface-elevated)] border border-[var(--border-light)] p-6 min-h-[260px]">
               <img
                 src={blobUrl}
                 alt={file.name}
                 referrerPolicy="no-referrer"
-                className="max-w-full max-h-[420px] object-contain rounded"
+                className="max-w-full max-h-[420px] object-contain"
               />
             </div>
           ) : isVideo && blobUrl ? (
-            <div className="flex flex-col items-center justify-center bg-black border border-slate-800 rounded-lg p-4 min-h-[260px]">
+            <div className="flex flex-col items-center justify-center bg-black border border-[var(--text-heading)] p-4 min-h-[260px]">
               <video
                 src={blobUrl}
                 controls
-                className="max-w-full max-h-[400px] rounded"
+                className="max-w-full max-h-[400px]"
               />
             </div>
           ) : isText ? (
-            <pre className="bg-[#111827] border border-slate-800 rounded-lg p-5 font-mono text-xs text-slate-200 whitespace-pre-wrap leading-relaxed overflow-x-auto">
+            <pre className="bg-[var(--bg-surface-elevated)] border border-[var(--border-light)] p-5 text-xs text-[var(--text-main)] whitespace-pre-wrap leading-relaxed overflow-x-auto">
               {textPreview}
             </pre>
           ) : isPdf && blobUrl ? (
-            <div className="bg-[#111827] border border-slate-800 rounded-lg overflow-hidden h-[420px]">
+            <div className="border border-[var(--border-light)] overflow-hidden h-[420px]">
               <iframe
                 src={blobUrl}
                 title={file.name}
@@ -221,12 +220,12 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
               />
             </div>
           ) : (
-            <div className="bg-[#111827] border border-slate-800 rounded-lg p-8 text-center">
-              <p className="text-sm font-medium text-slate-100">
-                Предпросмотр для формата .{file.extension} не поддерживается в браузере
+            <div className="border border-dashed border-[var(--border-light)] p-8 text-center">
+              <p className="text-sm font-bold text-[var(--text-heading)]">
+                Предпросмотр для .{file.extension} не поддерживается в браузере
               </p>
-              <p className="text-xs text-slate-400 mt-1.5">
-                Вы можете проверить заголовок во вкладке «Байты (Hex)» или сразу сохранить файл на диск.
+              <p className="text-xs text-[var(--text-muted)] mt-2">
+                Откройте вкладку «Hex-дамп» для проверки заголовка или сразу сохраните файл на диск.
               </p>
             </div>
           )}

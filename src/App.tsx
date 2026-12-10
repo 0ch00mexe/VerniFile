@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   AlertTriangle,
@@ -37,6 +37,14 @@ import { DesktopBuildsView } from './components/DesktopBuildsView';
 import { GuideView } from './components/GuideView';
 
 type AppTab = 'recovery' | 'desktop' | 'guide';
+type ThemeMode = 'light' | 'dark' | 'matrix';
+
+const THEME_CYCLE: ThemeMode[] = ['dark', 'matrix', 'light'];
+const THEME_LABELS: Record<ThemeMode, string> = {
+  dark: 'DARK',
+  matrix: 'MATRIX',
+  light: 'LIGHT',
+};
 
 interface LoadedDiskSource {
   id: string;
@@ -57,9 +65,9 @@ interface DirectoryHandleLike {
 }
 
 const CATEGORY_LABELS: { id: 'all' | FileCategory; label: string }[] = [
-  { id: 'all', label: 'Все файлы' },
-  { id: 'images', label: 'Фото / Скрины / Картинки' },
-  { id: 'videos', label: 'Видео и ролики' },
+  { id: 'all', label: 'Все' },
+  { id: 'images', label: 'Фото / Скрины' },
+  { id: 'videos', label: 'Видео' },
   { id: 'documents', label: 'Документы' },
   { id: 'archives', label: 'Архивы' },
   { id: 'audio', label: 'Аудио' },
@@ -70,12 +78,12 @@ function detectFsHint(buf: Uint8Array): string {
   if (buf.length >= 512) {
     const decoder = new TextDecoder('ascii', { fatal: false });
     const bootHead = decoder.decode(buf.subarray(3, 11));
-    if (bootHead.includes('MSDOS') || bootHead.includes('FAT')) return 'Флешка (FAT32)';
-    if (bootHead.includes('NTFS')) return 'Диск Windows (NTFS)';
-    if (bootHead.includes('EXFAT')) return 'Флешка (exFAT)';
-    if (buf[510] === 0x55 && buf[511] === 0xaa) return 'Образ диска';
+    if (bootHead.includes('MSDOS') || bootHead.includes('FAT')) return 'FAT32';
+    if (bootHead.includes('NTFS')) return 'NTFS';
+    if (bootHead.includes('EXFAT')) return 'EXFAT';
+    if (buf[510] === 0x55 && buf[511] === 0xaa) return 'DISK_IMG';
   }
-  return 'Файл образа';
+  return 'RAW_BIN';
 }
 
 function getCategoryIcon(category: FileCategory) {
@@ -99,14 +107,14 @@ function getCategoryIcon(category: FileCategory) {
 function getMethodLabel(method: RecoveredFile['sourceMethod']): string {
   switch (method) {
     case 'fat_deleted':
-      return 'Удалённый файл';
+      return 'FAT_DELETED';
     case 'trash_dir':
-      return 'Найден в корзине';
+      return 'RECYCLE_BIN';
     case 'mounted_file':
-      return 'Файл на носителе';
+      return 'MOUNTED';
     case 'signature':
     default:
-      return 'Найден в памяти';
+      return 'RAW_CARVE';
   }
 }
 
@@ -149,6 +157,31 @@ async function collectDirectoryEntries(
 }
 
 export default function App() {
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    try {
+      const saved = localStorage.getItem('lazarus_theme');
+      if (saved === 'dark' || saved === 'light' || saved === 'matrix') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'dark';
+  });
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    try {
+      localStorage.setItem('lazarus_theme', theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
+  const toggleTheme = () =>
+    setTheme((prev) => {
+      const idx = THEME_CYCLE.indexOf(prev);
+      return THEME_CYCLE[(idx + 1) % THEME_CYCLE.length];
+    });
+
   const [activeTab, setActiveTab] = useState<AppTab>('recovery');
   const [sources, setSources] = useState<LoadedDiskSource[]>([]);
   const [selectedSourceId, setSelectedSourceId] = useState<string>('');
@@ -248,7 +281,7 @@ export default function App() {
   const handleLoadUserFile = async (file: File) => {
     if (file.size > 256 * 1024 * 1024) {
       setScanError(
-        'Файл больше 256 МБ. Для дисков ПК, флешек и телефонов скачайте оффлайн-версию Лазарь v5.0.'
+        'Файл больше 256 МБ. Для дисков ПК, флешек и телефонов скачайте настольную оффлайн-версию Лазарь v8.0.'
       );
       setActiveTab('recovery');
       return;
@@ -286,7 +319,7 @@ export default function App() {
           kind: 'usb_folder',
           name: `${prefixLabel}: ${dirHandle.name}`,
           size: totalSize,
-          fsHint: `${entries.length} объектов`,
+          fsHint: `${entries.length} OBJ`,
           entries,
         };
         await upsertAndScanSource(source);
@@ -327,7 +360,7 @@ export default function App() {
       kind: 'usb_folder',
       name: `${pendingFolderPrefixRef.current}: ${rootLabel}`,
       size: totalSize,
-      fsHint: `${entries.length} объектов`,
+      fsHint: `${entries.length} OBJ`,
       entries,
     };
     await upsertAndScanSource(source);
@@ -445,7 +478,7 @@ export default function App() {
         data: f.data,
       }))
     );
-    triggerBlobDownload(zipBlob, 'Lazarus_v5_Recovered.zip');
+    triggerBlobDownload(zipBlob, 'Lazarus_v8_Recovered.zip');
   };
 
   const handleDrop = (e: React.DragEvent) => {
@@ -457,126 +490,129 @@ export default function App() {
     }
   };
 
+  const progressPct = isScanning
+    ? Math.max(0, Math.min(100, Math.round(scanProgress?.percent ?? 0)))
+    : summary
+    ? 100
+    : 0;
+
   return (
-    <div className="min-h-screen flex flex-col bg-[#090D16] text-slate-100">
-      {/* Hidden image & folder pickers */}
+    <div className="min-h-screen flex flex-col text-[var(--text-main)]">
+      {/* Hidden file/folder inputs */}
       <input
         ref={fileInputRef}
         type="file"
+        accept=".img,.dd,.raw,.bin,.iso,.dmg,application/octet-stream"
         className="hidden"
-        accept=".img,.dd,.raw,.iso,.bin,*"
         onChange={(e) => {
-          const file = e.target.files?.[0];
-          if (file) void handleLoadUserFile(file);
+          const f = e.target.files?.[0];
+          if (f) void handleLoadUserFile(f);
           e.target.value = '';
         }}
       />
       <input
         ref={dirInputRef}
         type="file"
-        className="hidden"
         multiple
         {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
-        onChange={(e) => void handleDirectoryInputChange(e)}
+        className="hidden"
+        onChange={handleDirectoryInputChange}
       />
 
-      {/* Top Bar: strict 3-zone contract */}
-      <header className="bg-[#111827] border-b border-slate-800">
-        <div className="max-w-[1440px] mx-auto px-6 h-16 flex items-center justify-between gap-8">
-          <a
-            href="#top"
-            onClick={(e) => {
-              e.preventDefault();
-              setActiveTab('recovery');
-            }}
-            className="text-lg font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0"
+      {/* TOP NAVBAR — exact coren33.com anatomy */}
+      <header className="sticky top-0 z-30 bg-[var(--bg-main)] border-b border-[var(--text-heading)]">
+        <div className="max-w-[1240px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+          {/* Left: Brand + rectangular version badge */}
+          <button
+            type="button"
+            onClick={() => setActiveTab('recovery')}
+            className="inline-flex items-center gap-2.5 shrink-0 cursor-pointer"
           >
-            Лазарь
-          </a>
+            <span className="text-base font-extrabold tracking-[-0.07em] text-[var(--text-heading)]">
+              ЛАЗАРЬ
+            </span>
+            <span className="px-1.5 py-0.5 text-[10px] font-bold uppercase border border-[var(--text-heading)] text-[var(--text-heading)] leading-none">
+              v8.0
+            </span>
+          </button>
 
-          <nav
-            className="hidden md:flex items-center gap-7 text-sm font-medium"
-            aria-label="Основная навигация"
-          >
-            <button
-              type="button"
-              onClick={() => setActiveTab('recovery')}
-              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                activeTab === 'recovery'
-                  ? 'border-blue-500 text-slate-100'
-                  : 'border-transparent text-slate-400 hover:text-slate-100'
-              }`}
-            >
-              Восстановление
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('desktop')}
-              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                activeTab === 'desktop'
-                  ? 'border-blue-500 text-slate-100'
-                  : 'border-transparent text-slate-400 hover:text-slate-100'
-              }`}
-            >
-              Оффлайн-версии
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('guide')}
-              className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                activeTab === 'guide'
-                  ? 'border-blue-500 text-slate-100'
-                  : 'border-transparent text-slate-400 hover:text-slate-100'
-              }`}
-            >
-              Памятка
-            </button>
+          {/* Center: ./ prefixed nav links */}
+          <nav className="hidden md:flex items-center gap-6" aria-label="Разделы">
+            {(
+              [
+                { id: 'recovery', label: 'восстановление' },
+                { id: 'desktop', label: 'программа' },
+                { id: 'guide', label: 'памятка' },
+              ] as { id: AppTab; label: string }[]
+            ).map((tab) => {
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`c33-nav-link text-sm whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                    active
+                      ? 'font-bold text-[var(--text-heading)] underline underline-offset-4'
+                      : 'font-medium text-[var(--text-main)]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
           </nav>
 
-          <div className="shrink-0">
+          {/* Right: ◐ Theme toggle (DARK / MATRIX / LIGHT) + primary CTA */}
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={toggleTheme}
+              title="Переключить тему: Dark / Matrix / Light"
+              aria-label="Переключить тему"
+              className="px-2.5 h-9 border border-[var(--text-heading)] bg-[var(--bg-main)] text-[var(--text-heading)] hover:bg-[var(--text-heading)] hover:text-[var(--bg-main)] inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider leading-none transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <span className="text-sm leading-none">◐</span>
+              <span>{THEME_LABELS[theme]}</span>
+            </button>
             <button
               type="button"
               onClick={() => setActiveTab('desktop')}
-              className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-500"
+              className="c33-btn-primary px-3.5 h-9 text-xs uppercase tracking-wider whitespace-nowrap shrink-0 cursor-pointer"
             >
-              Скачать v5.0
+              Скачать v8.0
             </button>
           </div>
         </div>
 
-        {/* Mobile navigation row */}
-        <div className="md:hidden border-t border-slate-800 px-4 py-2 flex items-center gap-4 overflow-x-auto text-xs font-medium">
-          <button
-            type="button"
-            onClick={() => setActiveTab('recovery')}
-            className={`py-1 whitespace-nowrap shrink-0 ${
-              activeTab === 'recovery' ? 'text-blue-400 font-semibold' : 'text-slate-400'
-            }`}
-          >
-            Восстановление
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('desktop')}
-            className={`py-1 whitespace-nowrap shrink-0 ${
-              activeTab === 'desktop' ? 'text-blue-400 font-semibold' : 'text-slate-400'
-            }`}
-          >
-            Оффлайн-версии
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('guide')}
-            className={`py-1 whitespace-nowrap shrink-0 ${
-              activeTab === 'guide' ? 'text-blue-400 font-semibold' : 'text-slate-400'
-            }`}
-          >
-            Памятка
-          </button>
+        {/* Mobile sub-nav strip */}
+        <div className="md:hidden border-t border-[var(--border-light)] grid grid-cols-3 bg-[var(--bg-main)]">
+          {(
+            [
+              { id: 'recovery', label: './поиск' },
+              { id: 'desktop', label: './скачать' },
+              { id: 'guide', label: './памятка' },
+            ] as { id: AppTab; label: string }[]
+          ).map((tab, idx) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveTab(tab.id)}
+              className={`py-2.5 text-xs font-bold text-center cursor-pointer ${
+                idx > 0 ? 'border-l border-[var(--border-light)]' : ''
+              } ${
+                activeTab === tab.id
+                  ? 'bg-[var(--text-heading)] text-[var(--bg-main)]'
+                  : 'text-[var(--text-main)]'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
         </div>
       </header>
 
-      {/* Main Content */}
+      {/* MAIN CONTENT */}
       <main className="flex-1">
         {activeTab === 'desktop' ? (
           <DesktopBuildsView />
@@ -585,138 +621,226 @@ export default function App() {
             onGoToRecovery={() => setActiveTab('recovery')}
             onGoToDesktop={() => setActiveTab('desktop')}
           />
-        ) : (
-          <div className="max-w-[1440px] mx-auto px-6 py-6 grid grid-cols-1 lg:grid-cols-[296px_1fr] gap-6 items-start">
-            {/* Left Sidebar */}
-            <aside className="bg-[#111827] border border-slate-800 rounded-xl p-5 space-y-6">
-              {/* Source Menu Panel */}
-              <div>
-                <h2 className="text-xs font-semibold text-slate-400 mb-3">
-                  1. Выбор телефона, флешки или диска
-                </h2>
+        ) : !activeSource ? (
+          /* ================= LANDING / HERO (exact coren33.com split terminal) ================= */
+          <section
+            className="max-w-[1240px] mx-auto px-4 sm:px-6 py-10 sm:py-16"
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragOver(true);
+            }}
+            onDragLeave={() => setIsDragOver(false)}
+            onDrop={handleDrop}
+          >
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-start">
+              {/* Left Hero Copy */}
+              <div className="lg:col-span-7">
+                <div className="inline-flex items-center gap-2 border border-[var(--text-heading)] px-2 py-1 text-[11px] font-bold uppercase tracking-wider mb-6">
+                  <span className="bg-[var(--text-heading)] text-[var(--bg-main)] px-1.5 py-0.5">
+                    LOCAL
+                  </span>
+                  <span className="text-[var(--text-heading)]">
+                    ./lazarus --offline --read-only
+                  </span>
+                </div>
 
-                <label htmlFor="drive-select" className="sr-only">
-                  Выберите подключённую флешку или образ
-                </label>
-                <select
-                  id="drive-select"
-                  disabled={isScanning || sources.length === 0}
-                  value={selectedSourceId}
-                  onChange={(e) => {
-                    const found = sources.find((s) => s.id === e.target.value);
-                    if (found) {
-                      setSelectedSourceId(found.id);
-                      void startScanWithSource(found);
-                    }
-                  }}
-                  className="w-full px-3 py-2 text-xs font-medium text-slate-100 bg-slate-800/80 border border-slate-700 rounded-lg focus:outline-none focus:border-blue-500 disabled:text-slate-500"
-                >
-                  {sources.length === 0 ? (
-                    <option value="">Список пуст — подключите носитель</option>
-                  ) : (
-                    sources.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name} ({formatBytes(s.size)})
-                      </option>
-                    ))
-                  )}
-                </select>
+                <h1 className="text-5xl sm:text-7xl font-extrabold text-[var(--text-heading)] tracking-[-0.09em] leading-[0.92]">
+                  ЛАЗАРЬ
+                  <span className="block font-normal text-3xl sm:text-5xl tracking-[-0.06em] mt-2">
+                    возвращает файлы
+                  </span>
+                </h1>
 
-                {activeSource && (
-                  <div className="mt-3 p-3.5 bg-slate-900 border border-slate-800 rounded-lg">
-                    <div className="flex items-start gap-2.5">
-                      {activeSource.kind === 'usb_folder' ? (
-                        <Usb className="w-4 h-4 text-blue-400 shrink-0 mt-0.5" />
-                      ) : (
-                        <HardDrive className="w-4 h-4 text-blue-400 shrink-0 mt-0.5" />
-                      )}
-                      <div className="min-w-0">
-                        <div className="text-sm font-semibold text-slate-100 truncate">
-                          {activeSource.name}
-                        </div>
-                        <div className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
-                          {formatBytes(activeSource.size)} · {activeSource.fsHint}
-                        </div>
-                      </div>
-                    </div>
+                <p className="mt-7 mb-7 pl-4 border-l-[3px] border-[var(--text-heading)] text-sm sm:text-base text-[var(--text-main)] max-w-xl leading-relaxed">
+                  Автономное восстановление случайно удалённых фото, видео до 64 ГБ, документов и кэша мессенджеров с дисков ПК, флешек, SD-карт и телефонов Android/Huawei. Без интернета, регистрации и отправки данных.
+                </p>
 
-                    <div className="mt-3 pt-3 border-t border-slate-800 flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={isScanning}
-                        onClick={() => void startScanWithSource(activeSource)}
-                        className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap"
-                      >
-                        <RotateCw className="w-3.5 h-3.5" />
-                        Сканировать
-                      </button>
-                      {activeSource.isSample && (
-                        <button
-                          type="button"
-                          onClick={() => void handleDownloadSampleImage()}
-                          className="px-2.5 py-1.5 text-xs font-medium text-slate-300 bg-slate-800 border border-slate-700 hover:bg-slate-700 rounded-md transition-colors whitespace-nowrap"
-                          title="Скачать тестовый .img файл"
-                        >
-                          .img
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                <div className="mt-3 space-y-2">
+                <div className="flex flex-wrap gap-3">
                   <button
                     type="button"
-                    disabled={isScanning}
-                    onClick={() => void handleConnectFolderSource('USB / Флешка')}
-                    className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-blue-300 bg-blue-950/70 border border-blue-800/70 hover:bg-blue-900/60 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
+                    onClick={() => setActiveTab('desktop')}
+                    className="c33-btn-primary px-5 py-3.5 text-xs uppercase tracking-wider inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <Usb className="w-3.5 h-3.5" />
-                    Выбрать подключённую флешку
+                    <Download className="w-4 h-4" />
+                    Скачать Лазарь v8.0 для ПК
                   </button>
                   <button
                     type="button"
-                    disabled={isScanning}
-                    onClick={() => void handleConnectFolderSource('Телефон')}
-                    className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-slate-200 bg-slate-800/80 border border-slate-700 hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
-                  >
-                    <Smartphone className="w-3.5 h-3.5" />
-                    Восстановить с телефона
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isScanning}
-                    onClick={() => fileInputRef.current?.click()}
-                    className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-slate-200 bg-slate-800/80 border border-slate-700 hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
-                  >
-                    <FolderOpen className="w-3.5 h-3.5" />
-                    Открыть образ (.img / .dd)
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isScanning}
                     onClick={() => void handleRunSampleDisk()}
-                    className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-slate-400 hover:text-slate-100 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap"
+                    className="c33-btn-secondary px-5 py-3.5 text-xs uppercase tracking-wider inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    Тестовая флешка (фото + видео)
+                    Тестовый образ (.img)
                   </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-x-6 gap-y-2 mt-7 text-[11px] text-[var(--text-muted)] uppercase">
+                  <div>
+                    <b className="text-[var(--text-heading)]">01</b> 100% оффлайн · 0 байт в сеть
+                  </div>
+                  <div>
+                    <b className="text-[var(--text-heading)]">02</b> USB авторотация без зависаний
+                  </div>
+                  <div>
+                    <b className="text-[var(--text-heading)]">03</b> Корзина + NTFS $MFT + 64 ГБ
+                  </div>
+                  <div>
+                    <b className="text-[var(--text-heading)]">04</b> Умная сортировка по папкам
+                  </div>
                 </div>
               </div>
 
-              {/* Scan Mode */}
-              <div className="pt-5 border-t border-slate-800">
-                <h2 className="text-xs font-semibold text-slate-400 mb-3">
-                  2. Режим сканирования
-                </h2>
-                <div className="grid grid-cols-2 gap-1 p-1 bg-[#0B1120] border border-slate-800 rounded-lg">
+              {/* Right: coren33.com Terminal Window for direct browser source selection */}
+              <div
+                className={`lg:col-span-5 c33-card transition-colors ${
+                  isDragOver ? 'bg-[var(--bg-surface-elevated)]' : ''
+                }`}
+              >
+                <div className="px-4 py-2.5 bg-[var(--text-heading)] text-[var(--bg-main)] flex items-center justify-between text-[11px] font-bold uppercase tracking-wider">
+                  <span>LAZARUS_BROWSER // INPUT</span>
+                  <span>v8.0</span>
+                </div>
+
+                <div className="p-5 space-y-4">
+                  <div className="text-xs text-[var(--text-main)] leading-relaxed">
+                    <span className="text-[var(--text-muted)]">&gt; </span>
+                    Выберите носитель, папку или перетащите бинарный образ диска (<code>.img</code>, <code>.dd</code>, <code>.raw</code>) для локальной проверки в браузере:
+                  </div>
+
+                  {/* Joined sharp source selector grid */}
+                  <div className="grid grid-cols-1 border-t border-l border-[var(--text-heading)]">
+                    <button
+                      type="button"
+                      onClick={() => void handleConnectFolderSource('Флешка / Диск')}
+                      className="border-r border-b border-[var(--text-heading)] p-4 text-left flex items-center justify-between gap-3 bg-[var(--bg-main)] text-[var(--text-heading)] hover:bg-[var(--text-heading)] hover:text-[var(--bg-main)] transition-colors cursor-pointer group"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <Usb className="w-4 h-4 shrink-0" />
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold uppercase">Открыть флешку или папку</div>
+                          <div className="text-[11px] opacity-70 truncate mt-0.5">
+                            USB, SD-карта, локальная папка
+                          </div>
+                        </div>
+                      </div>
+                      <span className="text-sm font-bold shrink-0">→</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleConnectFolderSource('Телефон')}
+                      className="border-r border-b border-[var(--text-heading)] p-4 text-left flex items-center justify-between gap-3 bg-[var(--bg-main)] text-[var(--text-heading)] hover:bg-[var(--text-heading)] hover:text-[var(--bg-main)] transition-colors cursor-pointer group"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <Smartphone className="w-4 h-4 shrink-0" />
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold uppercase">Папка / копия телефона</div>
+                          <div className="text-[11px] opacity-70 truncate mt-0.5">
+                            DCIM, Telegram/WhatsApp кэш, резервная копия
+                          </div>
+                        </div>
+                      </div>
+                      <span className="text-sm font-bold shrink-0">→</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="border-r border-b border-[var(--text-heading)] p-4 text-left flex items-center justify-between gap-3 bg-[var(--bg-main)] text-[var(--text-heading)] hover:bg-[var(--text-heading)] hover:text-[var(--bg-main)] transition-colors cursor-pointer group"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <HardDrive className="w-4 h-4 shrink-0" />
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold uppercase">Открыть образ диска (.img/.dd)</div>
+                          <div className="text-[11px] opacity-70 truncate mt-0.5">
+                            Посекторный поиск FAT32 и сигнатур до 256 МБ
+                          </div>
+                        </div>
+                      </div>
+                      <span className="text-sm font-bold shrink-0">→</span>
+                    </button>
+                  </div>
+
+                  {scanError && (
+                    <div className="p-3 border border-[var(--danger-border)] text-xs text-[var(--danger)]">
+                      [ERR] {scanError}
+                    </div>
+                  )}
+
+                  <div className="pt-2 border-t border-dashed border-[var(--border-light)] flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                    <span>
+                      &gt; WAITING_FOR_MEDIA <span className="c33-cursor" />
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadSampleImage()}
+                      className="underline underline-offset-4 hover:text-[var(--text-heading)] cursor-pointer"
+                    >
+                      скачать .img
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Bottom 4-cell status bar (exact coren33.com .terminal-status-line) */}
+            <div className="mt-12 grid grid-cols-2 lg:grid-cols-4 border-t border-b border-[var(--text-heading)] bg-[var(--bg-main)]">
+              <div className="p-3.5 text-[11px] font-bold uppercase text-[var(--text-heading)]">
+                WIN / MACOS / LINUX
+              </div>
+              <div className="p-3.5 text-[11px] font-bold uppercase text-[var(--text-heading)] border-l border-[var(--text-heading)]">
+                WPD AUTO-ROTATE 80f/5m
+              </div>
+              <div className="p-3.5 text-[11px] font-bold uppercase text-[var(--text-heading)] border-t lg:border-t-0 lg:border-l border-[var(--text-heading)]">
+                NTFS $MFT + RAW 64GB
+              </div>
+              <div className="p-3.5 text-[11px] font-bold uppercase text-[var(--text-heading)] border-t border-l lg:border-t-0 border-[var(--text-heading)]">
+                STRICT OFFLINE · 0 TELEMETRY
+              </div>
+            </div>
+          </section>
+        ) : (
+          /* ================= FOCUSED RECOVERY WORKSPACE ================= */
+          <section className="max-w-[1240px] mx-auto px-4 sm:px-6 py-8">
+            {/* Workspace top bar */}
+            <div className="flex flex-wrap items-center justify-between gap-4 pb-5 mb-6 border-b border-[var(--text-heading)]">
+              <div className="flex flex-wrap items-center gap-3 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isScanning) handleStopScan();
+                    setSelectedSourceId('');
+                    setResults([]);
+                    setSummary(null);
+                  }}
+                  className="c33-btn-secondary px-3 py-1.5 text-xs uppercase whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  ← Носители
+                </button>
+                <span className="px-2 py-1 text-[10px] font-bold uppercase bg-[var(--text-heading)] text-[var(--bg-main)] shrink-0">
+                  {activeSource.fsHint}
+                </span>
+                <h1 className="text-base sm:text-lg font-extrabold text-[var(--text-heading)] truncate">
+                  {activeSource.name}
+                </h1>
+                <span className="text-xs text-[var(--text-muted)] tabular-nums">
+                  ({formatBytes(activeSource.size)})
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Mode toggle */}
+                <div className="inline-flex border border-[var(--text-heading)] bg-[var(--bg-main)]">
                   <button
                     type="button"
                     disabled={isScanning}
-                    onClick={() => setScanMode('quick')}
-                    className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+                    onClick={() => {
+                      setScanMode('quick');
+                      void startScanWithSource(activeSource, 'quick');
+                    }}
+                    className={`px-3 py-1.5 text-xs font-bold uppercase cursor-pointer ${
                       scanMode === 'quick'
-                        ? 'bg-slate-800 text-slate-100'
-                        : 'text-slate-400 hover:text-slate-200'
+                        ? 'bg-[var(--text-heading)] text-[var(--bg-main)]'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-heading)]'
                     }`}
                   >
                     Быстрый
@@ -724,464 +848,269 @@ export default function App() {
                   <button
                     type="button"
                     disabled={isScanning}
-                    onClick={() => setScanMode('deep')}
-                    className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+                    onClick={() => {
+                      setScanMode('deep');
+                      void startScanWithSource(activeSource, 'deep');
+                    }}
+                    className={`px-3 py-1.5 text-xs font-bold uppercase border-l border-[var(--text-heading)] cursor-pointer ${
                       scanMode === 'deep'
-                        ? 'bg-slate-800 text-slate-100'
-                        : 'text-slate-400 hover:text-slate-200'
+                        ? 'bg-[var(--text-heading)] text-[var(--bg-main)]'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-heading)]'
                     }`}
                   >
                     Глубокий
                   </button>
                 </div>
-                <p className="text-xs text-slate-400 mt-2 leading-relaxed">
-                  {scanMode === 'quick'
-                    ? 'Проверяет корзину, фото, скриншоты, видео и удалённые записи, отсеивая битые фрагменты.'
-                    : 'Полный побайтовый поиск с проверкой структуры каждого файла.'}
-                </p>
-              </div>
 
-              {/* Category Filter */}
-              <div className="pt-5 border-t border-slate-800">
-                <h2 className="text-xs font-semibold text-slate-400 mb-2.5">
-                  3. Фильтр по типам
-                </h2>
-                <div className="space-y-1">
-                  {CATEGORY_LABELS.map((cat) => {
-                    const active = categoryFilter === cat.id;
-                    return (
-                      <button
-                        key={cat.id}
-                        type="button"
-                        onClick={() => {
-                          setCategoryFilter(cat.id);
-                          setFolderFilter('all');
-                        }}
-                        className={`w-full flex items-center justify-between px-3 py-2 text-xs rounded-lg transition-colors ${
-                          active
-                            ? 'bg-blue-950/80 text-blue-300 font-semibold'
-                            : 'text-slate-300 hover:bg-slate-800/70 font-medium'
-                        }`}
-                      >
-                        <span className="truncate">{cat.label}</span>
-                        <span className="font-mono tabular-nums text-slate-400">
-                          {categoryCounts[cat.id]}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Desktop v5 Link */}
-              <div className="pt-5 border-t border-slate-800">
-                <p className="text-xs text-slate-400 leading-relaxed">
-                  Для дисков компьютера (Корзина + NTFS), флешек и телефонов Android скачайте настольную версию:
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('desktop')}
-                  className="mt-2 text-xs font-semibold text-blue-400 hover:text-blue-300 transition-colors"
-                >
-                  Скачать Лазарь v5.0 →
-                </button>
-              </div>
-            </aside>
-
-            {/* Main Viewport */}
-            <section className="min-w-0 space-y-5">
-              {scanError && (
-                <div className="bg-red-950/60 border border-red-800/80 rounded-xl px-5 py-4 flex items-center justify-between gap-4 text-sm text-red-200">
-                  <div className="flex items-center gap-2.5">
-                    <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
-                    <span>{scanError}</span>
-                  </div>
+                {isScanning ? (
                   <button
                     type="button"
-                    onClick={() => setScanError(null)}
-                    className="text-xs font-semibold text-red-300 hover:text-red-100 whitespace-nowrap"
+                    onClick={handleStopScan}
+                    className="c33-btn-danger px-4 py-1.5 text-xs uppercase inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    Скрыть
+                    <Square className="w-3.5 h-3.5" />
+                    Стоп
                   </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void startScanWithSource(activeSource)}
+                    className="c33-btn-secondary px-4 py-1.5 text-xs uppercase inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RotateCw className="w-3.5 h-3.5" />
+                    Повторить
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={selectedIds.size === 0 || isScanning}
+                  onClick={handleDownloadSelected}
+                  className="c33-btn-primary px-4 py-1.5 text-xs uppercase inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Сохранить ({selectedIds.size})
+                </button>
+              </div>
+            </div>
+
+            {scanError && (
+              <div className="mb-5 p-3.5 border border-[var(--danger-border)] text-xs text-[var(--danger)]">
+                [ERR] {scanError}
+              </div>
+            )}
+
+            {/* Progress Card */}
+            <div className="c33-card p-4 mb-6">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs mb-2.5 tabular-nums">
+                <div className="text-[var(--text-main)]">
+                  <span className="text-[var(--text-muted)]">&gt; </span>
+                  {isScanning
+                    ? `Сканирование · найдено: ${scanProgress?.foundCount ?? 0} · проверено: ${formatBytes(scanProgress?.scannedBytes ?? 0)}`
+                    : summary
+                    ? `Готово · найдено файлов: ${summary.totalFound} (${formatBytes(summary.totalRecoverableBytes)}) · целых: ${summary.intactCount}`
+                    : 'Готово к сканированию'}
                 </div>
-              )}
-
-              {/* Scanning Progress Banner */}
-              {isScanning && scanProgress && (
-                <div className="bg-[#111827] border border-slate-800 rounded-xl p-6">
-                  <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
-                    <div>
-                      <h2 className="text-base font-semibold text-slate-100">
-                        Оффлайн-сканирование носителя...
-                      </h2>
-                      <p className="text-xs text-slate-400 mt-0.5 font-mono tabular-nums">
-                        {formatBytes(scanProgress.scannedBytes)} из{' '}
-                        {formatBytes(scanProgress.totalBytes)} · Целых: {scanProgress.foundCount} · Отсеяно битых: {scanProgress.skippedBroken}
-                      </p>
-                    </div>
-
-                    <div className="flex items-center gap-4">
-                      <span className="text-lg font-bold font-mono tabular-nums text-blue-400">
-                        {scanProgress.percent}%
-                      </span>
-                      <button
-                        type="button"
-                        onClick={handleStopScan}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap"
-                      >
-                        <Square className="w-3.5 h-3.5" />
-                        Остановить
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="h-2 w-full bg-slate-800 rounded-full overflow-hidden">
-                    <div
-                      className="h-full w-full bg-blue-500 transition-transform duration-150 ease-out"
-                      style={{
-                        transform: `scaleX(${Math.max(0.02, scanProgress.percent / 100)})`,
-                        transformOrigin: 'left',
-                      }}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {/* Empty / Dropzone State */}
-              {!isScanning && !summary && (
+                <div className="font-bold text-[var(--text-heading)]">{progressPct}%</div>
+              </div>
+              <div className="w-full h-1.5 bg-[var(--bg-surface-elevated)]">
                 <div
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setIsDragOver(true);
-                  }}
-                  onDragLeave={() => setIsDragOver(false)}
-                  onDrop={handleDrop}
-                  className={`bg-[#111827] border-2 border-dashed rounded-xl p-8 sm:p-14 text-center transition-colors ${
-                    isDragOver
-                      ? 'border-blue-500 bg-blue-950/30'
-                      : 'border-slate-800 hover:border-slate-700'
+                  className="h-full bg-[var(--text-heading)] transition-all duration-150"
+                  style={{ width: `${progressPct}%` }}
+                />
+              </div>
+            </div>
+
+            {/* Category filter strip + Search */}
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+              <div className="flex flex-wrap border-t border-l border-[var(--text-heading)] bg-[var(--bg-main)]">
+                {CATEGORY_LABELS.map((cat) => {
+                  const active = categoryFilter === cat.id;
+                  const count = categoryCounts[cat.id];
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setCategoryFilter(cat.id)}
+                      className={`px-3 py-1.5 text-xs font-bold uppercase border-r border-b border-[var(--text-heading)] tabular-nums whitespace-nowrap shrink-0 cursor-pointer ${
+                        active
+                          ? 'bg-[var(--text-heading)] text-[var(--bg-main)]'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-heading)]'
+                      }`}
+                    >
+                      {cat.label} [{count}]
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="relative min-w-[220px] flex-1 sm:flex-initial">
+                <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Поиск файла или папки..."
+                  className="w-full pl-8 pr-3 py-1.5 text-xs bg-[var(--bg-main)] border border-[var(--text-heading)] text-[var(--text-heading)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {/* Folder quick chips when multiple folders exist */}
+            {availableFolders.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1.5 mb-4">
+                <button
+                  type="button"
+                  onClick={() => setFolderFilter('all')}
+                  className={`px-2.5 py-1 text-[11px] font-bold uppercase border cursor-pointer ${
+                    folderFilter === 'all'
+                      ? 'border-[var(--text-heading)] bg-[var(--text-heading)] text-[var(--bg-main)]'
+                      : 'border-[var(--border-light)] text-[var(--text-muted)] hover:border-[var(--text-heading)]'
                   }`}
                 >
-                  <div className="w-12 h-12 mx-auto mb-5 rounded-xl bg-slate-800/80 border border-slate-700 flex items-center justify-center">
-                    <Usb className="w-5 h-5 text-blue-400" />
-                  </div>
-
-                  <h1 className="text-2xl sm:text-3xl font-bold text-slate-100 tracking-tight text-balance max-w-xl mx-auto">
-                    Лазарь 5.0 — восстановление фото и файлов
-                  </h1>
-                  <p className="text-sm sm:text-base text-slate-400 mt-3 max-w-xl mx-auto leading-relaxed">
-                    Полностью оффлайн. Возвращает удалённые фото, видео, документы и кэш мессенджеров с компьютера, флешек и телефона — и сам раскладывает всё по чистым папкам.
-                  </p>
-
-                  <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('desktop')}
-                      className="px-6 py-3 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-500"
-                    >
-                      Скачать Лазарь v5.0 для ПК
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleConnectFolderSource('USB / Флешка')}
-                      className="px-5 py-3 text-sm font-semibold text-slate-200 bg-slate-800 border border-slate-700 hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                    >
-                      Проверить папку / флешку здесь
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleRunSampleDisk()}
-                      className="px-5 py-3 text-sm font-medium text-slate-300 bg-slate-900 border border-slate-800 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                    >
-                      Тестовый образ
-                    </button>
-                  </div>
-
-                  <div className="mt-9 pt-6 border-t border-slate-800 grid grid-cols-1 sm:grid-cols-3 gap-5 text-left max-w-2xl mx-auto">
-                    <div>
-                      <div className="text-xs font-semibold text-slate-100">1. Компьютер и флешки</div>
-                      <div className="text-xs text-slate-400 mt-1">Корзина Windows ($Recycle.Bin), таблица NTFS и глубокий поиск до 64 ГБ.</div>
-                    </div>
-                    <div>
-                      <div className="text-xs font-semibold text-slate-100">2. Телефон и мессенджеры</div>
-                      <div className="text-xs text-slate-400 mt-1">Сразу проверяет кэш Telegram, WhatsApp, VK, камеру и скриншоты с автопереподключением.</div>
-                    </div>
-                    <div>
-                      <div className="text-xs font-semibold text-slate-100">3. Чистый порядок в папках</div>
-                      <div className="text-xs text-slate-400 mt-1">Отдельно Фото с камеры, Скриншоты, Картинки, Мессенджеры и Видео.</div>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* Results State */}
-              {!isScanning && summary && (
-                <>
-                  {summary.completedCleanly && (
-                    <div className="bg-emerald-950/50 border border-emerald-700/70 rounded-xl px-5 py-4 flex flex-wrap items-center justify-between gap-4">
-                      <div className="flex items-center gap-3">
-                        <div className="w-8 h-8 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0">
-                          <CheckCircle2 className="w-5 h-5" />
-                        </div>
-                        <div>
-                          <div className="text-sm font-bold text-emerald-100">
-                            Восстановление полностью завершено
-                          </div>
-                          <div className="text-xs text-emerald-300/90 mt-0.5 tabular-nums">
-                            Найдено целых файлов: {summary.intactCount} · Папок: {availableFolders.length} · Отсеяно битых: {summary.skippedBroken}
-                          </div>
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        disabled={selectedIds.size === 0}
-                        onClick={handleDownloadSelected}
-                        className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        Скачать по папкам ({selectedIds.size})
-                      </button>
-                    </div>
-                  )}
-
-                  {/* 4-Column Summary Strip */}
-                  <div className="bg-[#111827] border border-slate-800 rounded-xl grid grid-cols-2 md:grid-cols-4 divide-y md:divide-y-0 md:divide-x divide-slate-800">
-                    <div className="p-5">
-                      <div className="text-xs text-slate-400">Целых файлов</div>
-                      <div className="text-2xl font-bold font-mono tabular-nums text-emerald-400 mt-1">
-                        {summary.intactCount}
-                      </div>
-                    </div>
-                    <div className="p-5">
-                      <div className="text-xs text-slate-400">Отсеяно битых</div>
-                      <div className="text-2xl font-bold font-mono tabular-nums text-slate-300 mt-1">
-                        {summary.skippedBroken}
-                      </div>
-                    </div>
-                    <div className="p-5">
-                      <div className="text-xs text-slate-400">Умных папок</div>
-                      <div className="text-2xl font-bold font-mono tabular-nums text-slate-100 mt-1">
-                        {availableFolders.length}
-                      </div>
-                    </div>
-                    <div className="p-5">
-                      <div className="text-xs text-slate-400">
-                        Объём · {summary.durationMs} мс
-                      </div>
-                      <div className="text-2xl font-bold font-mono tabular-nums text-slate-100 mt-1">
-                        {formatBytes(summary.totalRecoverableBytes)}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Sorted Folders Strip */}
-                  {availableFolders.length > 0 && (
-                    <div className="bg-[#111827] border border-slate-800 rounded-xl p-4">
-                      <div className="text-xs font-semibold text-slate-400 mb-2.5">
-                        Умная сортировка по папкам
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setFolderFilter('all')}
-                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
-                            folderFilter === 'all'
-                              ? 'bg-blue-600 text-white'
-                              : 'bg-slate-800/80 text-slate-300 hover:bg-slate-800'
-                          }`}
-                        >
-                          Все папки ({results.length})
-                        </button>
-                        {availableFolders.map(([folder, count]) => (
-                          <button
-                            key={folder}
-                            type="button"
-                            onClick={() => setFolderFilter(folder)}
-                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
-                              folderFilter === folder
-                                ? 'bg-blue-600 text-white'
-                                : 'bg-slate-800/80 text-slate-300 hover:bg-slate-800'
-                            }`}
-                          >
-                            <Folder className="w-3.5 h-3.5 opacity-80" />
-                            <span>{folder}</span>
-                            <span className="font-mono opacity-80">({count})</span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Table & Toolbar Container */}
-                  <div className="bg-[#111827] border border-slate-800 rounded-xl overflow-hidden">
-                    <div className="p-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
-                      <div className="relative flex-1 min-w-[220px] max-w-sm">
-                        <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                        <input
-                          type="text"
-                          value={searchQuery}
-                          onChange={(e) => setSearchQuery(e.target.value)}
-                          placeholder="Поиск по имени, формату или папке..."
-                          className="w-full pl-9 pr-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 bg-slate-900 border border-slate-700 rounded-lg focus:outline-none focus:border-blue-500 transition-colors"
-                        />
-                      </div>
-
-                      <button
-                        type="button"
-                        disabled={selectedIds.size === 0}
-                        onClick={handleDownloadSelected}
-                        className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:bg-slate-800 disabled:text-slate-500 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        Восстановить выбранные по папкам ({selectedIds.size})
-                      </button>
-                    </div>
-
-                    {filteredFiles.length === 0 ? (
-                      <div className="p-12 text-center">
-                        <p className="text-sm font-medium text-slate-200">
-                          По выбранным фильтрам файлы не найдены
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setCategoryFilter('all');
-                            setFolderFilter('all');
-                            setSearchQuery('');
-                          }}
-                          className="mt-3 px-4 py-2 text-xs font-semibold text-blue-400 hover:text-blue-300"
-                        >
-                          Сбросить фильтры
-                        </button>
-                      </div>
+                  Все папки ({results.length})
+                </button>
+                {availableFolders.map(([folderPath, count]) => (
+                  <button
+                    key={folderPath}
+                    type="button"
+                    onClick={() => setFolderFilter(folderPath)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] border tabular-nums cursor-pointer ${
+                      folderFilter === folderPath
+                        ? 'border-[var(--text-heading)] bg-[var(--text-heading)] text-[var(--bg-main)] font-bold'
+                        : 'border-[var(--border-light)] text-[var(--text-main)] hover:border-[var(--text-heading)]'
+                    }`}
+                  >
+                    {folderFilter === folderPath ? (
+                      <FolderOpen className="w-3 h-3" />
                     ) : (
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left border-collapse">
-                          <thead>
-                            <tr className="border-b border-slate-800 bg-slate-900/70 text-xs font-medium text-slate-400">
-                              <th className="py-2.5 pl-4 pr-2 w-10">
-                                <input
-                                  type="checkbox"
-                                  checked={allVisibleSelected}
-                                  onChange={toggleSelectAllVisible}
-                                  aria-label="Выбрать все видимые файлы"
-                                  className="w-4 h-4 rounded border-slate-600 bg-slate-800 text-blue-500 focus:ring-blue-500"
-                                />
-                              </th>
-                              <th className="py-2.5 px-3">Имя файла</th>
-                              <th className="py-2.5 px-3">Папка назначения</th>
-                              <th className="py-2.5 px-3">Состояние</th>
-                              <th className="py-2.5 px-3 text-right">Размер</th>
-                              <th className="py-2.5 pl-3 pr-4 text-right">Действия</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-800/70 text-sm">
-                            {filteredFiles.map((file) => {
-                              const Icon = getCategoryIcon(file.category);
-                              const checked = selectedIds.has(file.id);
-                              return (
-                                <tr
-                                  key={file.id}
-                                  className={`h-11 transition-colors ${
-                                    checked ? 'bg-blue-950/35' : 'hover:bg-slate-800/40'
-                                  }`}
-                                >
-                                  <td className="pl-4 pr-2">
-                                    <input
-                                      type="checkbox"
-                                      checked={checked}
-                                      onChange={() => toggleSelectOne(file.id)}
-                                      aria-label={`Выбрать ${file.name}`}
-                                      className="w-4 h-4 rounded border-slate-600 bg-slate-800 text-blue-500 focus:ring-blue-500"
-                                    />
-                                  </td>
-                                  <td className="px-3 py-2">
-                                    <div className="flex items-center gap-2.5 min-w-0">
-                                      <Icon className="w-4 h-4 text-slate-500 shrink-0" />
-                                      <div className="min-w-0">
-                                        <div className="font-medium text-slate-100 truncate max-w-[260px]">
-                                          {file.name}
-                                        </div>
-                                        <div className="text-xs text-slate-400 truncate max-w-[300px]">
-                                          {file.extension.toUpperCase()} · {getMethodLabel(file.sourceMethod)}
-                                        </div>
-                                      </div>
-                                    </div>
-                                  </td>
-                                  <td className="px-3 py-2 text-xs text-slate-300 whitespace-nowrap font-mono">
-                                    {file.folderPath}/
-                                  </td>
-                                  <td className="px-3 py-2 whitespace-nowrap">
-                                    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-400">
-                                      <CheckCircle2 className="w-3.5 h-3.5" />
-                                      Целый
-                                    </span>
-                                  </td>
-                                  <td className="px-3 py-2 text-right font-mono text-xs text-slate-300 tabular-nums whitespace-nowrap">
-                                    {formatBytes(file.size)}
-                                  </td>
-                                  <td className="pl-3 pr-4 py-2 text-right whitespace-nowrap">
-                                    <div className="inline-flex items-center gap-1.5">
-                                      <button
-                                        type="button"
-                                        onClick={() => setPreviewFile(file)}
-                                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 rounded-md transition-colors"
-                                        title="Открыть предпросмотр"
-                                      >
-                                        <Eye className="w-3.5 h-3.5" />
-                                        <span className="hidden sm:inline">Открыть</span>
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleDownloadSingle(file)}
-                                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-300 hover:text-blue-200 bg-blue-950/70 hover:bg-blue-900/70 rounded-md transition-colors"
-                                        title="Сохранить этот файл"
-                                      >
-                                        <Download className="w-3.5 h-3.5" />
-                                        <span className="hidden sm:inline">Сохранить</span>
-                                      </button>
-                                    </div>
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
+                      <Folder className="w-3 h-3" />
                     )}
-                  </div>
-                </>
-              )}
-            </section>
-          </div>
+                    <span>{folderPath}</span>
+                    <span className="opacity-70">({count})</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Results Table */}
+            <div className="c33-card overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-[var(--bg-surface-elevated)] border-b border-[var(--text-heading)] text-[var(--text-heading)] uppercase">
+                    <th className="py-2.5 px-3 w-10">
+                      <input
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        onChange={toggleSelectAllVisible}
+                        aria-label="Выбрать все видимые файлы"
+                        className="accent-[var(--text-heading)] cursor-pointer"
+                      />
+                    </th>
+                    <th className="py-2.5 px-3 font-bold">Папка</th>
+                    <th className="py-2.5 px-3 font-bold">Файл</th>
+                    <th className="py-2.5 px-3 font-bold">Метод</th>
+                    <th className="py-2.5 px-3 font-bold text-right">Размер</th>
+                    <th className="py-2.5 px-3 font-bold text-right">Действия</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-light)]">
+                  {filteredFiles.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-12 px-4 text-center text-[var(--text-muted)]">
+                        {isScanning
+                          ? '> Идёт чтение секторов и поиск сигнатур...'
+                          : '> По выбранному фильтру файлы не найдены.'}
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredFiles.map((file) => {
+                      const Icon = getCategoryIcon(file.category);
+                      const checked = selectedIds.has(file.id);
+                      return (
+                        <tr
+                          key={file.id}
+                          className="hover:bg-[var(--bg-surface-elevated)] transition-colors"
+                        >
+                          <td className="py-2.5 px-3">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleSelectOne(file.id)}
+                              aria-label={`Выбрать ${file.name}`}
+                              className="accent-[var(--text-heading)] cursor-pointer"
+                            />
+                          </td>
+                          <td className="py-2.5 px-3 text-[var(--text-muted)] whitespace-nowrap">
+                            {file.folderPath}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <button
+                              type="button"
+                              onClick={() => setPreviewFile(file)}
+                              className="inline-flex items-center gap-2 text-[var(--text-heading)] font-bold hover:underline underline-offset-4 text-left cursor-pointer"
+                            >
+                              <Icon className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" />
+                              <span className="truncate max-w-[260px] sm:max-w-[360px]">
+                                {file.name}
+                              </span>
+                            </button>
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <span className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                              {file.integrity === 'intact' ? (
+                                <CheckCircle2 className="w-3 h-3 text-[var(--text-heading)]" />
+                              ) : (
+                                <AlertTriangle className="w-3 h-3 text-[var(--text-muted)]" />
+                              )}
+                              {getMethodLabel(file.sourceMethod)}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 text-right tabular-nums text-[var(--text-main)] whitespace-nowrap">
+                            {formatBytes(file.size)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setPreviewFile(file)}
+                                className="c33-btn-muted px-2 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                title="Предпросмотр"
+                              >
+                                <Eye className="w-3 h-3" />
+                                HEX
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDownloadSingle(file)}
+                                className="c33-btn-secondary px-2 py-1 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                title="Сохранить"
+                              >
+                                <Download className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
         )}
       </main>
 
-      {/* Quiet Footer */}
-      <footer className="border-t border-slate-800 bg-[#111827] mt-10">
-        <div className="max-w-[1440px] mx-auto px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-400">
-          <span>Лазарь v5.0 · Полностью оффлайн · Внешние сетевые запросы заблокированы</span>
-          <div className="flex items-center gap-4">
-            <button
-              type="button"
-              onClick={() => setActiveTab('desktop')}
-              className="hover:text-slate-100 transition-colors"
-            >
-              Windows · macOS · Linux
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('guide')}
-              className="hover:text-slate-100 transition-colors"
-            >
-              Правила безопасности
-            </button>
+      {/* FOOTER */}
+      <footer className="border-t border-[var(--text-heading)] bg-[var(--bg-main)] py-5">
+        <div className="max-w-[1240px] mx-auto px-4 sm:px-6 flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--text-muted)]">
+          <div>
+            <strong className="text-[var(--text-heading)]">ЛАЗАРЬ v8.0</strong> · LOCAL RECOVERY SYSTEM · 100% OFFLINE
           </div>
+          <div>Все операции выполняются локально на вашем устройстве.</div>
         </div>
       </footer>
 
-      {/* File Preview Modal */}
       <FilePreviewModal
         file={previewFile}
         onClose={() => setPreviewFile(null)}

@@ -58,7 +58,7 @@ if sys.stderr is None:
     except Exception:
         pass
 
-VERSION = "5.0"
+VERSION = "8.0"
 OFFLINE_ONLY = True
 
 SECTOR_SIZE = 512
@@ -70,8 +70,9 @@ MAX_AUDIO_SIZE = 200 * 1024 * 1024         # 200 MB
 MAX_VIDEO_SIZE = 64 * 1024 * 1024 * 1024   # 64 GB per video!
 MIN_FREE_SPACE_BYTES = 256 * 1024 * 1024   # Pause safely if destination has < 256 MB free
 CHECKPOINT_INTERVAL_BYTES = 64 * 1024 * 1024
-CHECKPOINT_FILENAME = ".lazarus_v5_checkpoint.json"
+CHECKPOINT_FILENAME = ".lazarus_v8_checkpoint.json"
 LEGACY_CHECKPOINT_FILENAMES = (
+    ".lazarus_v8_checkpoint.json",
     ".lazarus_v5_checkpoint.json",
     ".vernifile_v5_checkpoint.json",
     ".vernifile_v4_checkpoint.json",
@@ -121,6 +122,52 @@ def run_hidden_subprocess(cmd, timeout=6):
         kwargs["startupinfo"] = si
         kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
     return subprocess.run(cmd, **kwargs)
+
+
+def _win_keep_awake(enable: bool):
+    """Prevent Windows sleep / idle USB power-down during long multi-hour phone or disk recoveries."""
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        # ES_CONTINUOUS (0x80000000) | ES_SYSTEM_REQUIRED (0x00000001)
+        flags = 0x80000001 if enable else 0x80000000
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
+
+
+def _win_soft_reset_wpd_device(mtp_name: str) -> bool:
+    """
+    Virtual USB replug for wedged Android/Huawei WPD MTP sessions on Windows.
+    Requires Administrator privileges (Disable-PnpDevice / Enable-PnpDevice on WPD class).
+    Returns True if at least one matching WPD device was cycled cleanly.
+    """
+    if not sys.platform.startswith("win") or not is_admin():
+        return False
+    safe_name = re.sub(r"[^A-Za-z0-9А-Яа-яЁё _\-\.]", "", str(mtp_name or "")).strip()[:40]
+    ps_script = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        "$devs = @(Get-PnpDevice -Class WPD -Status OK);"
+        f"$q = '{safe_name}';"
+        "if ($q) { $m = @($devs | Where-Object { $_.FriendlyName -like ('*' + $q + '*') }); if ($m.Count -gt 0) { $devs = $m } }"
+        "if ($devs.Count -eq 0) { exit 2 }"
+        "$cycled = 0;"
+        "foreach ($d in $devs) {"
+        "  Disable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false | Out-Null;"
+        "  Start-Sleep -Milliseconds 1800;"
+        "  Enable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false | Out-Null;"
+        "  $cycled++;"
+        "}"
+        "if ($cycled -gt 0) { Write-Output ('RESET_OK:' + $cycled); exit 0 } else { exit 3 }"
+    )
+    try:
+        res = run_hidden_subprocess(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script],
+            timeout=25,
+        )
+        return res.returncode == 0 and "RESET_OK:" in (res.stdout or "")
+    except Exception:
+        return False
 
 
 class _WinHandleProc:
@@ -3067,7 +3114,7 @@ def pick_safe_default_output_dir(src_mount: str = "") -> str:
     return home_default
 
 
-def _apply_win_dark_titlebar(root: tk.Tk):
+def _apply_win_dark_titlebar(root: tk.Tk, dark: bool = True):
     if not sys.platform.startswith("win"):
         return
     try:
@@ -3084,7 +3131,7 @@ def _apply_win_dark_titlebar(root: tk.Tk):
 
         wid = root.winfo_id()
         hwnd = user32.GetParent(wid) or wid
-        val = ctypes.c_int(1)
+        val = ctypes.c_int(1 if dark else 0)
         res = dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
         if res != 0:
             dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(val), ctypes.sizeof(val))
@@ -3093,60 +3140,181 @@ def _apply_win_dark_titlebar(root: tk.Tk):
 
 
 # ==============================================================================
-# VerniFile v5.0 — World-Class 2-Screen Dark Studio UI (Instant, Calm, Zero Hang)
+# Лазарь v8.0 — Unified Monochrome Terminal UI (coren33.com Design System)
 # ==============================================================================
 
 class VerniFileV5App:
-    BG_CANVAS = "#090D16"
-    BG_SURFACE = "#111827"
-    BG_CARD = "#131C2E"
-    BG_CARD_HOVER = "#1A263D"
-    BG_ELEVATED = "#1E293B"
-    BG_SUBTLE = "#0D1322"
-    BORDER = "#1F2937"
-    BORDER_STRONG = "#334155"
-    TEXT_PRIMARY = "#F8FAFC"
-    TEXT_SECONDARY = "#CBD5E1"
-    TEXT_MUTED = "#94A3B8"
-    ACCENT = "#3B82F6"
-    ACCENT_HOVER = "#2563EB"
-    ACCENT_SOFT = "#172554"
-    ACCENT_TEXT = "#93C5FD"
-    GREEN = "#10B981"
-    GREEN_BG = "#064E3B"
-    GREEN_HOVER = "#065F46"
-    GREEN_TEXT = "#A7F3D0"
-    AMBER = "#F59E0B"
-    AMBER_BG = "#451A03"
-    AMBER_TEXT = "#FDE68A"
-    PURPLE = "#8B5CF6"
-    PURPLE_BG = "#2E1065"
-    PURPLE_TEXT = "#DDD6FE"
-    RED_BG = "#450A0A"
-    RED_HOVER = "#7F1D1D"
-    RED_BORDER = "#991B1B"
+    # Exact coren33.com monochrome terminal palettes (dark & light)
+    THEMES = {
+        "dark": {
+            "BG_CANVAS": "#050505",
+            "BG_SURFACE": "#050505",
+            "BG_CARD": "#050505",
+            "BG_CARD_HOVER": "#141414",
+            "BG_ELEVATED": "#141414",
+            "BG_SUBTLE": "#0D0D0D",
+            "BORDER": "#3A3A3A",
+            "BORDER_STRONG": "#FFFFFF",
+            "TEXT_PRIMARY": "#FFFFFF",
+            "TEXT_SECONDARY": "#E8E8E8",
+            "TEXT_MUTED": "#8E8E8E",
+            "ACCENT": "#FFFFFF",
+            "ACCENT_FG": "#050505",
+            "ACCENT_HOVER": "#050505",
+            "ACCENT_SOFT": "#FFFFFF",
+            "ACCENT_TEXT": "#050505",
+            "GREEN": "#FFFFFF",
+            "GREEN_BG": "#141414",
+            "GREEN_HOVER": "#FFFFFF",
+            "GREEN_TEXT": "#FFFFFF",
+            "AMBER": "#FFFFFF",
+            "AMBER_BG": "#141414",
+            "AMBER_TEXT": "#FFFFFF",
+            "PURPLE": "#8E8E8E",
+            "PURPLE_BG": "#141414",
+            "PURPLE_TEXT": "#E8E8E8",
+            "RED_BG": "#050505",
+            "RED_HOVER": "#DC2626",
+            "RED_BORDER": "#EF4444",
+            "RED_TEXT": "#FCA5A5",
+            "DISABLED_BG": "#141414",
+            "DISABLED_FG": "#525252",
+            "DISABLED_BORDER": "#2A2A2A",
+        },
+        "light": {
+            "BG_CANVAS": "#FFFFFF",
+            "BG_SURFACE": "#FFFFFF",
+            "BG_CARD": "#FFFFFF",
+            "BG_CARD_HOVER": "#F2F2F2",
+            "BG_ELEVATED": "#F2F2F2",
+            "BG_SUBTLE": "#F7F7F7",
+            "BORDER": "#C9C9C9",
+            "BORDER_STRONG": "#050505",
+            "TEXT_PRIMARY": "#050505",
+            "TEXT_SECONDARY": "#171717",
+            "TEXT_MUTED": "#696969",
+            "ACCENT": "#050505",
+            "ACCENT_FG": "#FFFFFF",
+            "ACCENT_HOVER": "#FFFFFF",
+            "ACCENT_SOFT": "#050505",
+            "ACCENT_TEXT": "#FFFFFF",
+            "GREEN": "#050505",
+            "GREEN_BG": "#F2F2F2",
+            "GREEN_HOVER": "#050505",
+            "GREEN_TEXT": "#050505",
+            "AMBER": "#050505",
+            "AMBER_BG": "#F2F2F2",
+            "AMBER_TEXT": "#050505",
+            "PURPLE": "#696969",
+            "PURPLE_BG": "#F2F2F2",
+            "PURPLE_TEXT": "#171717",
+            "RED_BG": "#FFFFFF",
+            "RED_HOVER": "#B91C1C",
+            "RED_BORDER": "#DC2626",
+            "RED_TEXT": "#B91C1C",
+            "DISABLED_BG": "#F2F2F2",
+            "DISABLED_FG": "#A3A3A3",
+            "DISABLED_BORDER": "#D4D4D4",
+        },
+        "matrix": {
+            "BG_CANVAS": "#030804",
+            "BG_SURFACE": "#030804",
+            "BG_CARD": "#030804",
+            "BG_CARD_HOVER": "#09170D",
+            "BG_ELEVATED": "#08140B",
+            "BG_SUBTLE": "#061008",
+            "BORDER": "#184226",
+            "BORDER_STRONG": "#00FF66",
+            "TEXT_PRIMARY": "#00FF66",
+            "TEXT_SECONDARY": "#C8F7D6",
+            "TEXT_MUTED": "#5C9E70",
+            "ACCENT": "#00FF66",
+            "ACCENT_FG": "#030804",
+            "ACCENT_HOVER": "#030804",
+            "ACCENT_SOFT": "#00FF66",
+            "ACCENT_TEXT": "#030804",
+            "GREEN": "#00FF66",
+            "GREEN_BG": "#08140B",
+            "GREEN_HOVER": "#00FF66",
+            "GREEN_TEXT": "#00FF66",
+            "AMBER": "#00FF66",
+            "AMBER_BG": "#08140B",
+            "AMBER_TEXT": "#00FF66",
+            "PURPLE": "#5C9E70",
+            "PURPLE_BG": "#08140B",
+            "PURPLE_TEXT": "#C8F7D6",
+            "RED_BG": "#030804",
+            "RED_HOVER": "#DC2626",
+            "RED_BORDER": "#EF4444",
+            "RED_TEXT": "#FCA5A5",
+            "DISABLED_BG": "#08140B",
+            "DISABLED_FG": "#2C5E3B",
+            "DISABLED_BORDER": "#14331E",
+        },
+    }
+
+    BG_CANVAS = "#050505"
+    BG_SURFACE = "#050505"
+    BG_CARD = "#050505"
+    BG_CARD_HOVER = "#141414"
+    BG_ELEVATED = "#141414"
+    BG_SUBTLE = "#0D0D0D"
+    BORDER = "#3A3A3A"
+    BORDER_STRONG = "#FFFFFF"
+    TEXT_PRIMARY = "#FFFFFF"
+    TEXT_SECONDARY = "#E8E8E8"
+    TEXT_MUTED = "#8E8E8E"
+    ACCENT = "#FFFFFF"
+    ACCENT_FG = "#050505"
+    ACCENT_HOVER = "#050505"
+    ACCENT_SOFT = "#FFFFFF"
+    ACCENT_TEXT = "#050505"
+    GREEN = "#FFFFFF"
+    GREEN_BG = "#141414"
+    GREEN_HOVER = "#FFFFFF"
+    GREEN_TEXT = "#FFFFFF"
+    AMBER = "#FFFFFF"
+    AMBER_BG = "#141414"
+    AMBER_TEXT = "#FFFFFF"
+    PURPLE = "#8E8E8E"
+    PURPLE_BG = "#141414"
+    PURPLE_TEXT = "#E8E8E8"
+    RED_BG = "#050505"
+    RED_HOVER = "#DC2626"
+    RED_BORDER = "#EF4444"
     RED_TEXT = "#FCA5A5"
+    DISABLED_BG = "#141414"
+    DISABLED_FG = "#525252"
+    DISABLED_BORDER = "#2A2A2A"
+
+    THEME_ORDER = ("dark", "matrix", "light")
+    THEME_LABELS = {"dark": "◐ DARK", "matrix": "◐ MATRIX", "light": "◐ LIGHT"}
+
+    def _apply_theme_tokens(self, mode: str):
+        self._theme_mode = mode if mode in self.THEMES else "dark"
+        palette = self.THEMES[self._theme_mode]
+        for k, v in palette.items():
+            setattr(self, k, v)
 
     def __init__(self, root: tk.Tk):
         self.root = root
+        self._apply_theme_tokens("dark")
         self.os_name = (
             "Windows" if sys.platform.startswith("win")
             else "macOS" if sys.platform == "darwin"
             else "Linux"
         )
-        self.ui_font = (
-            "Segoe UI" if sys.platform.startswith("win")
-            else "SF Pro Text" if sys.platform == "darwin"
-            else "Ubuntu"
-        )
-        self.mono_font = (
-            "Cascadia Mono" if sys.platform.startswith("win")
+        # Unified coren33.com monospace typography across every control
+        mono = (
+            "Consolas" if sys.platform.startswith("win")
             else "Menlo" if sys.platform == "darwin"
-            else "Ubuntu Mono"
+            else "DejaVu Sans Mono"
         )
-        self.root.title(f"Лазарь v{VERSION}")
-        self.root.geometry("1020x700")
-        self.root.minsize(840, 580)
+        self.ui_font = mono
+        self.mono_font = mono
+        self.root.title(f"ЛАЗАРЬ // v{VERSION}")
+        self.root.geometry("1040x710")
+        self.root.minsize(860, 580)
         self.root.configure(bg=self.BG_CANVAS)
 
         self._set_custom_icon()
@@ -3156,6 +3324,7 @@ class VerniFileV5App:
         self.is_scanning = False
         self.sources = []
         self.selected_source = None
+        self._active_screen = "home"
         self.last_win_bitmask = get_windows_logical_bitmask()
         self._ui_queue = queue.Queue()
         self._filters_open = False
@@ -3172,6 +3341,7 @@ class VerniFileV5App:
         self.last_out_dir = ""
         self._progress_pct = 0.0
         self._progress_done = False
+        self._done_banner_text = ""
         self._row_index = 0
 
         self._init_vars()
@@ -3184,10 +3354,11 @@ class VerniFileV5App:
 
     def _init_vars(self):
         self.out_var = tk.StringVar(value=pick_safe_default_output_dir())
-        self.status_var = tk.StringVar(value="Нажмите «Начать восстановление».")
+        self.status_var = tk.StringVar(value="> Готово к запуску. Нажмите «НАЧАТЬ ВОССТАНОВЛЕНИЕ».")
         self.pct_var = tk.StringVar(value="0%")
-        self.summary_var = tk.StringVar(value="Найдено: 0")
-        self.home_status_var = tk.StringVar(value="Поиск подключённых носителей...")
+        self.summary_var = tk.StringVar(value="НАЙДЕНО: 0")
+        self.home_status_var = tk.StringVar(value="ПОИСК НОСИТЕЛЕЙ...")
+        self.ws_title_var = tk.StringVar(value="")
 
         self.opt_photos = tk.BooleanVar(value=True)
         self.opt_videos = tk.BooleanVar(value=True)
@@ -3233,43 +3404,89 @@ class VerniFileV5App:
             pass
 
     def _on_first_paint(self):
-        _apply_win_dark_titlebar(self.root)
+        _apply_win_dark_titlebar(self.root, dark=(self._theme_mode != "light"))
         # Instant (<5ms) Win32 local & USB drives appear immediately!
         fast = list_fast_local_sources()
         if fast:
             self._apply_sources(fast, initial=True)
         self.refresh_sources_async(initial=True)
 
+    def _toggle_theme(self):
+        """Cycle live coren33.com themes: dark (#050505) -> matrix (#030804 + #00FF66) -> light (#FFFFFF)."""
+        idx = self.THEME_ORDER.index(self._theme_mode) if self._theme_mode in self.THEME_ORDER else 0
+        next_mode = self.THEME_ORDER[(idx + 1) % len(self.THEME_ORDER)]
+        self._apply_theme_tokens(next_mode)
+        self.root.configure(bg=self.BG_CANVAS)
+        _apply_win_dark_titlebar(self.root, dark=(self._theme_mode != "light"))
+        self._set_custom_icon()
+
+        # Snapshot live UI state before rebuilding widgets
+        cur_screen = self._active_screen
+        cur_src = self.selected_source
+        cur_filters_open = self._filters_open
+        cur_done_visible = bool(self._progress_done and self._done_banner_text)
+        cur_pause_txt = self.pause_btn.cget("text") if hasattr(self, "pause_btn") else "ПАУЗА"
+
+        if hasattr(self, "shell") and self.shell.winfo_exists():
+            self.shell.destroy()
+
+        self._build_ui()
+        self._render_device_cards()
+
+        if cur_screen == "workspace" and cur_src is not None:
+            badge_txt, badge_bg, badge_fg, title, _ = self._source_visual_meta(cur_src)
+            self.ws_badge.config(text=badge_txt, bg=badge_bg, fg=badge_fg)
+            self.ws_title_var.set(title)
+            self.home_frame.pack_forget()
+            self.work_frame.pack(fill=tk.BOTH, expand=True)
+            self._active_screen = "workspace"
+            if cur_filters_open:
+                self._filters_open = False
+                self._toggle_filters()
+            if cur_done_visible:
+                self.done_label.config(text=self._done_banner_text)
+                self.done_banner.pack(fill=tk.X, pady=(0, 14), before=self.setup_card)
+        else:
+            self._show_home_screen()
+
+        # Restore button enablement & pause state accurately
+        self._set_btn_enabled(self.start_btn, not self.is_scanning)
+        self._set_btn_enabled(self.back_btn, not self.is_scanning)
+        self._set_btn_enabled(self.pause_btn, self.is_scanning)
+        self._set_btn_enabled(self.stop_btn, self.is_scanning)
+        self._set_btn_enabled(self.open_btn, self.found_count > 0 or bool(self.last_out_dir))
+        self.pause_btn.config(text=cur_pause_txt)
+
+        # Repopulate results table & active category filter tab
+        self._select_result_filter(self._active_filter_cat)
+        self.root.after(20, self._draw_progress_bar)
+
     def _set_custom_icon(self):
+        """Sharp square terminal icon (monochrome or phosphor Matrix green)."""
         try:
             img = tk.PhotoImage(width=32, height=32)
-            check_pts = set()
-            pts = [
-                (8, 17), (9, 17), (9, 18), (10, 18), (10, 19), (11, 19),
-                (11, 20), (12, 20), (12, 21), (13, 21), (13, 22), (14, 21),
-                (15, 20), (16, 19), (17, 18), (18, 17), (19, 16), (20, 15),
-                (21, 14), (22, 13), (23, 12), (24, 11),
-            ]
-            for px, py in pts:
+            bg = "#030804" if self._theme_mode == "matrix" else "#050505"
+            fg = "#00FF66" if self._theme_mode == "matrix" else "#FFFFFF"
+            # Crisp rising chevron + vertical stem inside 1px white frame
+            glyph = set()
+            for y in range(10, 24):
+                glyph.add((15, y))
+                glyph.add((16, y))
+            for step in range(7):
                 for dx in (0, 1):
-                    for dy in (0, 1, -1):
-                        if 0 <= px + dx < 32 and 0 <= py + dy < 32:
-                            check_pts.add((px + dx, py + dy))
+                    glyph.add((15 - step, 10 + step + dx))
+                    glyph.add((16 + step, 10 + step + dx))
+            for x in range(10, 22):
+                glyph.add((x, 24))
+                glyph.add((x, 25))
             for y in range(32):
                 row_cols = []
                 for x in range(32):
-                    in_corner = (
-                        (x < 4 and y < 4 and (3 - x) ** 2 + (3 - y) ** 2 > 14)
-                        or (x > 27 and y < 4 and (x - 28) ** 2 + (3 - y) ** 2 > 14)
-                        or (x < 4 and y > 27 and (3 - x) ** 2 + (y - 28) ** 2 > 14)
-                        or (x > 27 and y > 27 and (x - 28) ** 2 + (y - 28) ** 2 > 14)
-                    )
-                    if in_corner:
-                        row_cols.append(self.BG_CANVAS)
-                    elif (x, y) in check_pts:
-                        row_cols.append("#FFFFFF")
+                    is_border = x in (1, 30) and 1 <= y <= 30 or y in (1, 30) and 1 <= x <= 30
+                    if is_border or (x, y) in glyph:
+                        row_cols.append(fg)
                     else:
-                        row_cols.append("#3B82F6" if y < 16 else "#1D4ED8")
+                        row_cols.append(bg)
                 img.put("{" + " ".join(row_cols) + "}", to=(0, y))
             self._app_icon = img
             self.root.iconphoto(True, self._app_icon)
@@ -3277,24 +3494,32 @@ class VerniFileV5App:
             pass
 
     def _make_btn(self, parent, text, command, variant="secondary", padx=14, pady=8):
+        """Sharp 0px-radius monochrome terminal button with coren33.com inverted hover."""
         if variant == "primary":
-            bg, hover, fg, border = self.ACCENT, self.ACCENT_HOVER, "#FFFFFF", self.ACCENT
-            font_spec = (self.ui_font, 10, "bold")
+            bg, fg = self.TEXT_PRIMARY, self.BG_CANVAS
+            hover_bg, hover_fg = self.BG_CANVAS, self.TEXT_PRIMARY
+            border = self.TEXT_PRIMARY
+            font_spec = (self.mono_font, 10, "bold")
         elif variant == "danger":
-            bg, hover, fg, border = self.RED_BG, self.RED_HOVER, self.RED_TEXT, self.RED_BORDER
-            font_spec = (self.ui_font, 9, "bold")
-        elif variant == "success":
-            bg, hover, fg, border = self.GREEN_BG, self.GREEN_HOVER, self.GREEN_TEXT, self.GREEN
-            font_spec = (self.ui_font, 9, "bold")
-        elif variant == "amber":
-            bg, hover, fg, border = self.AMBER_BG, "#78350F", self.AMBER_TEXT, self.AMBER
-            font_spec = (self.ui_font, 9, "bold")
+            bg, fg = self.RED_BG, self.RED_TEXT
+            hover_bg, hover_fg = self.RED_HOVER, "#FFFFFF"
+            border = self.RED_BORDER
+            font_spec = (self.mono_font, 9, "bold")
+        elif variant in ("success", "amber"):
+            bg, fg = self.BG_CANVAS, self.TEXT_PRIMARY
+            hover_bg, hover_fg = self.TEXT_PRIMARY, self.BG_CANVAS
+            border = self.TEXT_PRIMARY
+            font_spec = (self.mono_font, 9, "bold")
         elif variant == "ghost":
-            bg, hover, fg, border = self.BG_CANVAS, self.BG_ELEVATED, self.TEXT_SECONDARY, self.BG_CANVAS
-            font_spec = (self.ui_font, 9)
+            bg, fg = self.BG_CANVAS, self.TEXT_SECONDARY
+            hover_bg, hover_fg = self.TEXT_PRIMARY, self.BG_CANVAS
+            border = self.BORDER
+            font_spec = (self.mono_font, 9)
         else:
-            bg, hover, fg, border = self.BG_ELEVATED, "#334155", self.TEXT_PRIMARY, self.BORDER_STRONG
-            font_spec = (self.ui_font, 9)
+            bg, fg = self.BG_CANVAS, self.TEXT_PRIMARY
+            hover_bg, hover_fg = self.TEXT_PRIMARY, self.BG_CANVAS
+            border = self.BORDER_STRONG if variant == "strong" else self.BORDER
+            font_spec = (self.mono_font, 9, "bold")
 
         wrap = tk.Frame(parent, bg=border, padx=1, pady=1)
         btn = tk.Button(
@@ -3303,9 +3528,9 @@ class VerniFileV5App:
             command=command,
             bg=bg,
             fg=fg,
-            activebackground=hover,
-            activeforeground=fg,
-            disabledforeground="#64748B",
+            activebackground=hover_bg,
+            activeforeground=hover_fg,
+            disabledforeground=self.DISABLED_FG,
             relief="flat",
             bd=0,
             highlightthickness=0,
@@ -3316,18 +3541,22 @@ class VerniFileV5App:
         )
         btn.pack(fill=tk.BOTH, expand=True)
         btn._normal_bg = bg
-        btn._hover_bg = hover
+        btn._normal_fg = fg
+        btn._hover_bg = hover_bg
+        btn._hover_fg = hover_fg
         btn._border = border
         btn._variant = variant
         btn._wrap = wrap
 
         def on_enter(_e):
             if str(btn["state"]) != "disabled":
-                btn.config(bg=hover)
+                btn.config(bg=hover_bg, fg=hover_fg)
+                wrap.config(bg=self.RED_BORDER if variant == "danger" else self.TEXT_PRIMARY)
 
         def on_leave(_e):
             if str(btn["state"]) != "disabled":
-                btn.config(bg=bg)
+                btn.config(bg=bg, fg=fg)
+                wrap.config(bg=border)
 
         btn.bind("<Enter>", on_enter)
         btn.bind("<Leave>", on_leave)
@@ -3335,13 +3564,11 @@ class VerniFileV5App:
 
     def _set_btn_enabled(self, btn, enabled: bool):
         if enabled:
-            btn.config(state=tk.NORMAL, bg=btn._normal_bg, cursor="hand2")
+            btn.config(state=tk.NORMAL, bg=btn._normal_bg, fg=btn._normal_fg, cursor="hand2")
             btn._wrap.config(bg=btn._border)
         else:
-            disabled_bg = "#1E3A8A" if btn._variant == "primary" else self.BG_SUBTLE
-            disabled_border = "#1E3A8A" if btn._variant == "primary" else self.BORDER
-            btn.config(state=tk.DISABLED, bg=disabled_bg, cursor="arrow")
-            btn._wrap.config(bg=disabled_border)
+            btn.config(state=tk.DISABLED, bg=self.DISABLED_BG, fg=self.DISABLED_FG, cursor="arrow")
+            btn._wrap.config(bg=self.DISABLED_BORDER)
 
     def _make_toggle_chip(self, parent, label: str, var: tk.BooleanVar, accent_style: str = "blue"):
         wrap = tk.Frame(parent, padx=1, pady=1)
@@ -3350,25 +3577,34 @@ class VerniFileV5App:
             relief="flat",
             bd=0,
             highlightthickness=0,
-            font=(self.ui_font, 9),
+            font=(self.mono_font, 9),
             padx=10,
             pady=4,
             cursor="hand2",
         )
         btn.pack()
 
-        on_border = self.GREEN if accent_style == "green" else self.ACCENT
-        on_bg = self.GREEN_BG if accent_style == "green" else self.ACCENT_SOFT
-        on_fg = self.GREEN_TEXT if accent_style == "green" else self.ACCENT_TEXT
-        on_hover = self.GREEN_HOVER if accent_style == "green" else "#1E3A8A"
-
         def sync():
             if var.get():
-                wrap.config(bg=on_border)
-                btn.config(text=f"✓ {label}", bg=on_bg, fg=on_fg, activebackground=on_hover, activeforeground=on_fg)
+                wrap.config(bg=self.TEXT_PRIMARY)
+                btn.config(
+                    text=f"[x] {label}",
+                    bg=self.TEXT_PRIMARY,
+                    fg=self.BG_CANVAS,
+                    activebackground=self.BG_ELEVATED,
+                    activeforeground=self.TEXT_PRIMARY,
+                    font=(self.mono_font, 9, "bold"),
+                )
             else:
-                wrap.config(bg=self.BORDER_STRONG)
-                btn.config(text=label, bg=self.BG_SUBTLE, fg=self.TEXT_MUTED, activebackground=self.BG_ELEVATED, activeforeground=self.TEXT_PRIMARY)
+                wrap.config(bg=self.BORDER)
+                btn.config(
+                    text=f"[ ] {label}",
+                    bg=self.BG_CANVAS,
+                    fg=self.TEXT_MUTED,
+                    activebackground=self.BG_ELEVATED,
+                    activeforeground=self.TEXT_PRIMARY,
+                    font=(self.mono_font, 9),
+                )
 
         def toggle():
             var.set(not var.get())
@@ -3391,57 +3627,84 @@ class VerniFileV5App:
             bordercolor=self.BORDER,
             borderwidth=0,
             rowheight=30,
-            font=(self.ui_font, 9),
+            font=(self.mono_font, 9),
         )
         style.configure(
             "V5.Treeview.Heading",
-            background=self.BG_SUBTLE,
-            foreground=self.TEXT_MUTED,
+            background=self.BG_ELEVATED,
+            foreground=self.TEXT_PRIMARY,
             relief="flat",
             borderwidth=0,
             padding=(12, 8),
-            font=(self.ui_font, 9, "bold"),
+            font=(self.mono_font, 9, "bold"),
         )
         style.map(
             "V5.Treeview",
-            background=[("selected", self.ACCENT_SOFT)],
-            foreground=[("selected", "#FFFFFF")],
+            background=[("selected", self.TEXT_PRIMARY)],
+            foreground=[("selected", self.BG_CANVAS)],
         )
         style.configure(
             "V5.Vertical.TScrollbar",
-            background=self.BORDER_STRONG,
-            troughcolor=self.BG_SUBTLE,
-            bordercolor=self.BG_SUBTLE,
+            background=self.BORDER,
+            troughcolor=self.BG_CANVAS,
+            bordercolor=self.BG_CANVAS,
             arrowcolor=self.TEXT_MUTED,
             relief="flat",
         )
 
-        self.shell = tk.Frame(self.root, bg=self.BG_CANVAS, padx=26, pady=20)
+        self.shell = tk.Frame(self.root, bg=self.BG_CANVAS, padx=26, pady=18)
         self.shell.pack(fill=tk.BOTH, expand=True)
 
-        # Global Top Header (minimal, quiet, refined)
+        # Global Top Bar — exact coren33.com navbar anatomy
         top_bar = tk.Frame(self.shell, bg=self.BG_CANVAS)
-        top_bar.pack(fill=tk.X, pady=(0, 18))
+        top_bar.pack(fill=tk.X, pady=(0, 12))
 
         brand = tk.Frame(top_bar, bg=self.BG_CANVAS)
         brand.pack(side=tk.LEFT)
         tk.Label(
-            brand, text="Лазарь", bg=self.BG_CANVAS, fg=self.TEXT_PRIMARY, font=(self.ui_font, 18, "bold")
+            brand, text="ЛАЗАРЬ", bg=self.BG_CANVAS, fg=self.TEXT_PRIMARY, font=(self.mono_font, 17, "bold")
         ).pack(side=tk.LEFT)
+
+        ver_box = tk.Frame(brand, bg=self.TEXT_PRIMARY, padx=1, pady=1)
+        ver_box.pack(side=tk.LEFT, padx=(10, 0), pady=(2, 0))
         tk.Label(
-            brand, text=f"v{VERSION}", bg=self.BG_CANVAS, fg=self.ACCENT_TEXT, font=(self.mono_font, 10, "bold")
-        ).pack(side=tk.LEFT, padx=(8, 0), pady=(5, 0))
+            ver_box,
+            text=f"v{VERSION}",
+            bg=self.BG_CANVAS,
+            fg=self.TEXT_PRIMARY,
+            font=(self.mono_font, 8, "bold"),
+            padx=6,
+            pady=2,
+        ).pack()
+
+        tk.Label(
+            brand,
+            text="// LOCAL RECOVERY SYSTEM",
+            bg=self.BG_CANVAS,
+            fg=self.TEXT_MUTED,
+            font=(self.mono_font, 9),
+        ).pack(side=tk.LEFT, padx=(12, 0), pady=(3, 0))
 
         right_hdr = tk.Frame(top_bar, bg=self.BG_CANVAS)
         right_hdr.pack(side=tk.RIGHT)
         if sys.platform.startswith("win") and not self._is_elevated:
             adm_w, _ = self._make_btn(
-                right_hdr, "Включить доступ к дискам (Админ)", self._on_request_admin, variant="amber", padx=11, pady=4
+                right_hdr, "ДОСТУП К ДИСКАМ (АДМИН)", self._on_request_admin, variant="strong", padx=10, pady=4
             )
-            adm_w.pack(side=tk.LEFT, padx=(0, 12))
+            adm_w.pack(side=tk.LEFT, padx=(0, 10))
         tk.Label(
-            right_hdr, text="Оффлайн", bg=self.BG_CANVAS, fg=self.TEXT_MUTED, font=(self.ui_font, 9)
-        ).pack(side=tk.LEFT, pady=(3, 0))
+            right_hdr, text="OFFLINE", bg=self.BG_CANVAS, fg=self.TEXT_MUTED, font=(self.mono_font, 9)
+        ).pack(side=tk.LEFT, padx=(0, 10), pady=(1, 0))
+
+        # Signature coren33.com ◐ theme switcher: DARK -> MATRIX -> LIGHT
+        theme_lbl = self.THEME_LABELS.get(self._theme_mode, "◐ DARK")
+        theme_w, _ = self._make_btn(
+            right_hdr, theme_lbl, self._toggle_theme, variant="strong", padx=10, pady=3
+        )
+        theme_w.pack(side=tk.LEFT)
+
+        # Sharp 1px full-width navbar divider (coren33.com signature)
+        tk.Frame(self.shell, bg=self.BORDER_STRONG, height=1).pack(fill=tk.X, pady=(0, 18))
 
         # Container for the 2 screens
         self.screen_container = tk.Frame(self.shell, bg=self.BG_CANVAS)
@@ -3459,10 +3722,10 @@ class VerniFileV5App:
         hero.pack(fill=tk.X, pady=(0, 14))
         tk.Label(
             hero,
-            text="Выберите носитель",
+            text="> ВЫБЕРИТЕ НОСИТЕЛЬ",
             bg=self.BG_CANVAS,
             fg=self.TEXT_PRIMARY,
-            font=(self.ui_font, 14, "bold"),
+            font=(self.mono_font, 13, "bold"),
         ).pack(side=tk.LEFT)
 
         tk.Label(
@@ -3470,8 +3733,8 @@ class VerniFileV5App:
             textvariable=self.home_status_var,
             bg=self.BG_CANVAS,
             fg=self.TEXT_MUTED,
-            font=(self.ui_font, 9),
-        ).pack(side=tk.RIGHT, pady=(4, 0))
+            font=(self.mono_font, 9),
+        ).pack(side=tk.RIGHT, pady=(2, 0))
 
         # Scrollable Device Cards Area
         cards_outer = tk.Frame(self.home_frame, bg=self.BG_CANVAS)
@@ -3508,14 +3771,15 @@ class VerniFileV5App:
         self.cards_canvas.bind("<MouseWheel>", _on_wheel)
 
         # Clean Bottom Strip
+        tk.Frame(self.home_frame, bg=self.BORDER, height=1).pack(fill=tk.X, pady=(12, 12))
         bottom_bar = tk.Frame(self.home_frame, bg=self.BG_CANVAS)
-        bottom_bar.pack(fill=tk.X, pady=(14, 0))
+        bottom_bar.pack(fill=tk.X)
 
-        ref_w, _ = self._make_btn(bottom_bar, "↻ Обновить список", self.refresh_sources_async, padx=13, pady=7)
+        ref_w, _ = self._make_btn(bottom_bar, "↻ ОБНОВИТЬ СПИСОК", self.refresh_sources_async, variant="strong", padx=13, pady=7)
         ref_w.pack(side=tk.LEFT, padx=(0, 8))
-        fld_w, _ = self._make_btn(bottom_bar, "Выбрать папку", self.pick_phone_folder, padx=13, pady=7)
+        fld_w, _ = self._make_btn(bottom_bar, "./ВЫБРАТЬ ПАПКУ", self.pick_phone_folder, padx=13, pady=7)
         fld_w.pack(side=tk.LEFT, padx=(0, 8))
-        img_w, _ = self._make_btn(bottom_bar, "Открыть образ диска", self.pick_image_file, padx=13, pady=7)
+        img_w, _ = self._make_btn(bottom_bar, "./ОБРАЗ ДИСКА", self.pick_image_file, padx=13, pady=7)
         img_w.pack(side=tk.LEFT)
 
     def _source_visual_meta(self, src: dict):
@@ -3526,18 +3790,18 @@ class VerniFileV5App:
 
         if kind == "win_mtp":
             title = src.get("mtp_name") or lbl.replace("[Телефон Android / MTP]", "").strip() or "Телефон Android"
-            return "ТЕЛЕФОН", self.GREEN_BG, self.GREEN_TEXT, title, "Фото, видео, скриншоты, кэш Telegram / WhatsApp"
+            return "ТЕЛЕФОН", self.TEXT_PRIMARY, self.BG_CANVAS, title, "WPD MTP · фото, видео, скриншоты, кэш Telegram / WhatsApp"
         if kind == "phone":
             title = os.path.basename(src.get("device", "")) or lbl
-            return "ПАПКА", self.PURPLE_BG, self.PURPLE_TEXT, title, "Телефон, карта памяти или локальная копия"
+            return "ПАПКА", self.BG_ELEVATED, self.TEXT_PRIMARY, title, "Телефон, карта памяти или локальная копия"
         if src.get("is_usb"):
             clean = re.sub(r"^\[[^\]]+\]\s*", "", lbl)
             sub_parts = [p for p in [format_size(size_val) if size_val else "", fs, "Корзина + глубокий поиск"] if p]
-            return "USB", self.ACCENT_SOFT, self.ACCENT_TEXT, clean, " · ".join(sub_parts)
+            return "USB", self.TEXT_PRIMARY, self.BG_CANVAS, clean, " · ".join(sub_parts)
         clean = re.sub(r"^\[[^\]]+\]\s*", "", lbl)
         badge = "SSD" if src.get("is_ssd") else "ДИСК"
         sub_parts = [p for p in [format_size(size_val) if size_val else "", fs, "Корзина + NTFS + глубокий поиск"] if p]
-        return badge, self.BG_ELEVATED, self.TEXT_SECONDARY, clean, " · ".join(sub_parts)
+        return badge, self.BG_ELEVATED, self.TEXT_PRIMARY, clean, " · ".join(sub_parts)
 
     def _render_device_cards(self):
         for w in self.cards_inner.winfo_children():
@@ -3548,10 +3812,10 @@ class VerniFileV5App:
             empty.pack(fill=tk.X, pady=12)
             tk.Label(
                 empty,
-                text="Подключите телефон, флешку или нажмите «Обновить список»",
+                text="> Подключите телефон, флешку или нажмите «ОБНОВИТЬ СПИСОК»",
                 bg=self.BG_SURFACE,
                 fg=self.TEXT_MUTED,
-                font=(self.ui_font, 10),
+                font=(self.mono_font, 10),
                 pady=34,
             ).pack()
             return
@@ -3571,22 +3835,24 @@ class VerniFileV5App:
                 highlightthickness=1,
                 cursor="hand2",
             )
-            card.pack(fill=tk.X, pady=(0, 9))
+            card.pack(fill=tk.X, pady=(0, 8))
 
             row = tk.Frame(card, bg=self.BG_CARD, padx=16, pady=13, cursor="hand2")
             row.pack(fill=tk.X)
 
+            badge_wrap = tk.Frame(row, bg=self.BORDER_STRONG, padx=1, pady=1, cursor="hand2")
+            badge_wrap.pack(side=tk.LEFT, padx=(0, 14))
             badge = tk.Label(
-                row,
+                badge_wrap,
                 text=badge_txt,
                 bg=badge_bg,
                 fg=badge_fg,
                 font=(self.mono_font, 8, "bold"),
                 width=9,
-                pady=5,
+                pady=4,
                 cursor="hand2",
             )
-            badge.pack(side=tk.LEFT, padx=(0, 14))
+            badge.pack()
 
             text_col = tk.Frame(row, bg=self.BG_CARD, cursor="hand2")
             text_col.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -3596,7 +3862,7 @@ class VerniFileV5App:
                 text=title,
                 bg=self.BG_CARD,
                 fg=self.TEXT_PRIMARY,
-                font=(self.ui_font, 11, "bold"),
+                font=(self.mono_font, 11, "bold"),
                 anchor="w",
                 cursor="hand2",
             )
@@ -3607,7 +3873,7 @@ class VerniFileV5App:
                 text=subtitle,
                 bg=self.BG_CARD,
                 fg=self.TEXT_MUTED,
-                font=(self.ui_font, 9),
+                font=(self.mono_font, 9),
                 anchor="w",
                 cursor="hand2",
             )
@@ -3618,21 +3884,21 @@ class VerniFileV5App:
                 text="→",
                 bg=self.BG_CARD,
                 fg=self.TEXT_MUTED,
-                font=(self.ui_font, 13),
+                font=(self.mono_font, 13, "bold"),
                 cursor="hand2",
             )
             arrow.pack(side=tk.RIGHT, padx=(10, 2))
 
-            widgets = (card, row, badge, text_col, t_lbl, s_lbl, arrow)
+            widgets = (card, row, badge_wrap, badge, text_col, t_lbl, s_lbl, arrow)
 
             def _bind_card(s_obj=src, c_w=card, r_w=row, tc_w=text_col, tl=t_lbl, sl=s_lbl, ar=arrow, all_w=widgets):
                 def on_enter(_e):
-                    c_w.config(bg=self.BG_CARD_HOVER, highlightbackground=self.ACCENT)
+                    c_w.config(bg=self.BG_CARD_HOVER, highlightbackground=self.BORDER_STRONG)
                     r_w.config(bg=self.BG_CARD_HOVER)
                     tc_w.config(bg=self.BG_CARD_HOVER)
                     tl.config(bg=self.BG_CARD_HOVER)
                     sl.config(bg=self.BG_CARD_HOVER)
-                    ar.config(bg=self.BG_CARD_HOVER, fg=self.ACCENT_TEXT)
+                    ar.config(bg=self.BG_CARD_HOVER, fg=self.TEXT_PRIMARY)
 
                 def on_leave(_e):
                     c_w.config(bg=self.BG_CARD, highlightbackground=self.BORDER)
@@ -3660,56 +3926,57 @@ class VerniFileV5App:
         nav_row = tk.Frame(self.work_frame, bg=self.BG_CANVAS)
         nav_row.pack(fill=tk.X, pady=(0, 14))
 
-        back_w, self.back_btn = self._make_btn(nav_row, "← Носители", self._go_back_home, variant="secondary", padx=12, pady=6)
+        back_w, self.back_btn = self._make_btn(nav_row, "← НОСИТЕЛИ", self._go_back_home, variant="strong", padx=11, pady=5)
         back_w.pack(side=tk.LEFT, padx=(0, 14))
 
+        ws_badge_wrap = tk.Frame(nav_row, bg=self.BORDER_STRONG, padx=1, pady=1)
+        ws_badge_wrap.pack(side=tk.LEFT, padx=(0, 10))
         self.ws_badge = tk.Label(
-            nav_row, text="ДИСК", bg=self.ACCENT_SOFT, fg=self.ACCENT_TEXT, font=(self.mono_font, 8, "bold"), padx=9, pady=4
+            ws_badge_wrap, text="ДИСК", bg=self.TEXT_PRIMARY, fg=self.BG_CANVAS, font=(self.mono_font, 8, "bold"), padx=9, pady=4
         )
-        self.ws_badge.pack(side=tk.LEFT, padx=(0, 10))
+        self.ws_badge.pack()
 
-        self.ws_title_var = tk.StringVar(value="")
         tk.Label(
             nav_row,
             textvariable=self.ws_title_var,
             bg=self.BG_CANVAS,
             fg=self.TEXT_PRIMARY,
-            font=(self.ui_font, 13, "bold"),
+            font=(self.mono_font, 13, "bold"),
         ).pack(side=tk.LEFT)
 
-        flt_w, self.filters_btn = self._make_btn(nav_row, "Фильтры ▸", self._toggle_filters, variant="secondary", padx=11, pady=5)
+        flt_w, self.filters_btn = self._make_btn(nav_row, "ФИЛЬТРЫ ▸", self._toggle_filters, variant="secondary", padx=11, pady=5)
         flt_w.pack(side=tk.RIGHT)
 
-        # Done Banner (hidden until complete)
-        self.done_banner = tk.Frame(self.work_frame, bg=self.GREEN_BG, highlightbackground=self.GREEN, highlightthickness=1)
+        # Done Banner (hidden until complete — inverted terminal bar)
+        self.done_banner = tk.Frame(self.work_frame, bg=self.TEXT_PRIMARY, highlightbackground=self.BORDER_STRONG, highlightthickness=1)
         self.done_label = tk.Label(
             self.done_banner,
             text="",
-            bg=self.GREEN_BG,
-            fg=self.GREEN_TEXT,
-            font=(self.ui_font, 10, "bold"),
+            bg=self.TEXT_PRIMARY,
+            fg=self.BG_CANVAS,
+            font=(self.mono_font, 10, "bold"),
             padx=14,
             pady=10,
             anchor="w",
         )
         self.done_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        done_open_w, _ = self._make_btn(self.done_banner, "Открыть папку", self.open_output_dir, variant="success", padx=14, pady=6)
+        done_open_w, _ = self._make_btn(self.done_banner, "ОТКРЫТЬ ПАПКУ", self.open_output_dir, variant="strong", padx=14, pady=6)
         done_open_w.pack(side=tk.RIGHT, padx=12, pady=7)
 
         # Destination + Collapsible Filters Card
         self.setup_card = tk.Frame(self.work_frame, bg=self.BG_SURFACE, highlightbackground=self.BORDER, highlightthickness=1)
         self.setup_card.pack(fill=tk.X, pady=(0, 14))
-        s_in = tk.Frame(self.setup_card, bg=self.BG_SURFACE, padx=16, pady=14)
+        s_in = tk.Frame(self.setup_card, bg=self.BG_SURFACE, padx=16, pady=12)
         s_in.pack(fill=tk.X)
 
         dest_row = tk.Frame(s_in, bg=self.BG_SURFACE)
         dest_row.pack(fill=tk.X)
 
         tk.Label(
-            dest_row, text="Сохранить в:", bg=self.BG_SURFACE, fg=self.TEXT_MUTED, font=(self.ui_font, 9, "bold")
+            dest_row, text="СОХРАНИТЬ В:", bg=self.BG_SURFACE, fg=self.TEXT_MUTED, font=(self.mono_font, 9, "bold")
         ).pack(side=tk.LEFT, padx=(0, 10))
 
-        out_border = tk.Frame(dest_row, bg=self.BORDER_STRONG, padx=1, pady=1)
+        out_border = tk.Frame(dest_row, bg=self.BORDER, padx=1, pady=1)
         out_border.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
         tk.Entry(
             out_border,
@@ -3718,11 +3985,11 @@ class VerniFileV5App:
             fg=self.TEXT_PRIMARY,
             relief="flat",
             bd=0,
-            font=(self.ui_font, 10),
-            insertbackground=self.ACCENT,
+            font=(self.mono_font, 10),
+            insertbackground=self.TEXT_PRIMARY,
         ).pack(fill=tk.BOTH, expand=True, padx=10, pady=6)
 
-        pick_out_w, _ = self._make_btn(dest_row, "Изменить...", self.pick_output_dir, padx=12, pady=5)
+        pick_out_w, _ = self._make_btn(dest_row, "ИЗМЕНИТЬ...", self.pick_output_dir, variant="strong", padx=12, pady=5)
         pick_out_w.pack(side=tk.LEFT)
 
         # Collapsible Filter Drawer (HIDDEN by default!)
@@ -3744,7 +4011,7 @@ class VerniFileV5App:
 
         self.phone_zones_frame = tk.Frame(self.filters_panel, bg=self.BG_SURFACE)
         tk.Label(
-            self.phone_zones_frame, text="Разделы телефона:", bg=self.BG_SURFACE, fg=self.TEXT_MUTED, font=(self.ui_font, 9)
+            self.phone_zones_frame, text="ЗОНЫ ТЕЛЕФОНА:", bg=self.BG_SURFACE, fg=self.TEXT_MUTED, font=(self.mono_font, 9)
         ).pack(side=tk.LEFT, padx=(0, 8))
         for lbl, var in [
             ("Мессенджеры и кэш", self.opt_zone_messengers),
@@ -3758,16 +4025,16 @@ class VerniFileV5App:
         ctrl_row = tk.Frame(self.work_frame, bg=self.BG_CANVAS)
         ctrl_row.pack(fill=tk.X, pady=(0, 14))
 
-        start_w, self.start_btn = self._make_btn(ctrl_row, "Начать восстановление", self.start_scan, variant="primary", padx=20, pady=9)
+        start_w, self.start_btn = self._make_btn(ctrl_row, "НАЧАТЬ ВОССТАНОВЛЕНИЕ", self.start_scan, variant="primary", padx=18, pady=9)
         start_w.pack(side=tk.LEFT, padx=(0, 8))
 
-        pause_w, self.pause_btn = self._make_btn(ctrl_row, "Пауза", self.toggle_pause, variant="secondary", padx=13, pady=9)
+        pause_w, self.pause_btn = self._make_btn(ctrl_row, "ПАУЗА", self.toggle_pause, variant="strong", padx=13, pady=9)
         pause_w.pack(side=tk.LEFT, padx=(0, 8))
 
-        stop_w, self.stop_btn = self._make_btn(ctrl_row, "Стоп", self.stop_scan, variant="danger", padx=13, pady=9)
+        stop_w, self.stop_btn = self._make_btn(ctrl_row, "СТОП", self.stop_scan, variant="danger", padx=13, pady=9)
         stop_w.pack(side=tk.LEFT, padx=(0, 8))
 
-        open_w, self.open_btn = self._make_btn(ctrl_row, "Открыть папку", self.open_output_dir, variant="success", padx=13, pady=9)
+        open_w, self.open_btn = self._make_btn(ctrl_row, "ОТКРЫТЬ ПАПКУ", self.open_output_dir, variant="strong", padx=13, pady=9)
         open_w.pack(side=tk.LEFT)
 
         self._set_btn_enabled(self.pause_btn, False)
@@ -3782,8 +4049,8 @@ class VerniFileV5App:
             font=(self.mono_font, 10, "bold"),
         ).pack(side=tk.RIGHT, padx=(10, 2))
 
-        # Progress Card
-        prog_card = tk.Frame(self.work_frame, bg=self.BG_SURFACE, highlightbackground=self.BORDER, highlightthickness=1)
+        # Progress Card (sharp 1px terminal box + crisp 6px solid monochrome bar)
+        prog_card = tk.Frame(self.work_frame, bg=self.BG_SURFACE, highlightbackground=self.BORDER_STRONG, highlightthickness=1)
         prog_card.pack(fill=tk.X, pady=(0, 12))
         p_in = tk.Frame(prog_card, bg=self.BG_SURFACE, padx=16, pady=12)
         p_in.pack(fill=tk.X)
@@ -3791,57 +4058,62 @@ class VerniFileV5App:
         p_top = tk.Frame(p_in, bg=self.BG_SURFACE)
         p_top.pack(fill=tk.X, pady=(0, 8))
         tk.Label(
-            p_top, textvariable=self.status_var, bg=self.BG_SURFACE, fg=self.TEXT_SECONDARY, font=(self.ui_font, 9), anchor="w"
+            p_top, textvariable=self.status_var, bg=self.BG_SURFACE, fg=self.TEXT_SECONDARY, font=(self.mono_font, 9), anchor="w"
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
         tk.Label(
-            p_top, textvariable=self.pct_var, bg=self.BG_SURFACE, fg=self.ACCENT_TEXT, font=(self.mono_font, 10, "bold")
+            p_top, textvariable=self.pct_var, bg=self.BG_SURFACE, fg=self.TEXT_PRIMARY, font=(self.mono_font, 10, "bold")
         ).pack(side=tk.RIGHT, padx=(10, 0))
 
         self.progress_canvas = tk.Canvas(p_in, height=6, bg=self.BG_ELEVATED, highlightthickness=0, bd=0)
         self.progress_canvas.pack(fill=tk.X)
         self.progress_canvas.bind("<Configure>", self._draw_progress_bar)
 
-        # Quick Category Filter Tabs above Results Table
+        # Quick Category Filter Tabs above Results Table (coren33.com sharp bordered strip)
         self.cat_bar = tk.Frame(self.work_frame, bg=self.BG_CANVAS)
         self.cat_bar.pack(fill=tk.X, pady=(0, 8))
         self._cat_tab_btns = {}
+        self._cat_tab_wraps = {}
         for c_name in ("Все", "Фото", "Скриншоты", "Картинки", "Видео", "Мессенджеры", "Документы"):
+            is_act = c_name == self._active_filter_cat
+            tw = tk.Frame(self.cat_bar, bg=self.BORDER_STRONG if is_act else self.BORDER, padx=1, pady=1)
+            tw.pack(side=tk.LEFT, padx=(0, 4))
             btn = tk.Button(
-                self.cat_bar,
-                text=c_name,
+                tw,
+                text=c_name.upper(),
                 command=lambda n=c_name: self._select_result_filter(n),
-                bg=self.ACCENT_SOFT if c_name == "Все" else self.BG_CANVAS,
-                fg=self.ACCENT_TEXT if c_name == "Все" else self.TEXT_MUTED,
-                activebackground=self.BG_ELEVATED,
-                activeforeground=self.TEXT_PRIMARY,
+                bg=self.TEXT_PRIMARY if is_act else self.BG_CANVAS,
+                fg=self.BG_CANVAS if is_act else self.TEXT_MUTED,
+                activebackground=self.TEXT_PRIMARY,
+                activeforeground=self.BG_CANVAS,
                 relief="flat",
                 bd=0,
                 highlightthickness=0,
-                font=(self.ui_font, 9, "bold" if c_name == "Все" else "normal"),
-                padx=10,
+                font=(self.mono_font, 8, "bold" if is_act else "normal"),
+                padx=9,
                 pady=4,
                 cursor="hand2",
             )
-            btn.pack(side=tk.LEFT, padx=(0, 4))
+            btn.pack()
             self._cat_tab_btns[c_name] = btn
+            self._cat_tab_wraps[c_name] = tw
 
         tk.Label(
             self.cat_bar,
-            text="Двойной клик — открыть файл",
+            text="2x клик — открыть файл",
             bg=self.BG_CANVAS,
             fg=self.TEXT_MUTED,
-            font=(self.ui_font, 8),
+            font=(self.mono_font, 8),
         ).pack(side=tk.RIGHT, pady=(4, 0))
 
         # Results Table
-        table_card = tk.Frame(self.work_frame, bg=self.BG_SURFACE, highlightbackground=self.BORDER, highlightthickness=1)
+        table_card = tk.Frame(self.work_frame, bg=self.BG_SURFACE, highlightbackground=self.BORDER_STRONG, highlightthickness=1)
         table_card.pack(fill=tk.BOTH, expand=True)
 
         cols = ("folder", "file", "size")
         self.tree = ttk.Treeview(table_card, columns=cols, show="headings", style="V5.Treeview")
-        self.tree.heading("folder", text="Папка", anchor="w")
-        self.tree.heading("file", text="Файл", anchor="w")
-        self.tree.heading("size", text="Размер", anchor="e")
+        self.tree.heading("folder", text="ПАПКА", anchor="w")
+        self.tree.heading("file", text="ФАЙЛ", anchor="w")
+        self.tree.heading("size", text="РАЗМЕР", anchor="e")
         self.tree.column("folder", width=260, anchor="w")
         self.tree.column("file", width=480, anchor="w")
         self.tree.column("size", width=110, anchor="e")
@@ -3855,10 +4127,12 @@ class VerniFileV5App:
         sb.pack(side=tk.RIGHT, fill=tk.Y)
 
     def _show_home_screen(self):
+        self._active_screen = "home"
         self.work_frame.pack_forget()
         self.home_frame.pack(fill=tk.BOTH, expand=True)
 
     def _open_workspace(self, src: dict):
+        self._active_screen = "workspace"
         self.selected_source = src
         badge_txt, badge_bg, badge_fg, title, _ = self._source_visual_meta(src)
         self.ws_badge.config(text=badge_txt, bg=badge_bg, fg=badge_fg)
@@ -3883,7 +4157,7 @@ class VerniFileV5App:
 
     def _go_back_home(self):
         if self.is_scanning:
-            messagebox.showinfo("Лазарь", "Сначала нажмите «Стоп», чтобы вернуться к выбору носителя.")
+            messagebox.showinfo("Лазарь", "Сначала нажмите «СТОП», чтобы вернуться к выбору носителя.")
             return
         self._show_home_screen()
         self.refresh_sources_async(initial=False)
@@ -3891,7 +4165,7 @@ class VerniFileV5App:
     def _toggle_filters(self):
         self._filters_open = not self._filters_open
         if self._filters_open:
-            self.filters_btn.config(text="Фильтры ▾")
+            self.filters_btn.config(text="ФИЛЬТРЫ ▾")
             self.filters_panel.pack(fill=tk.X)
             is_phone = bool(self.selected_source and self.selected_source.get("kind") in ("win_mtp", "phone"))
             if is_phone and not self.phone_zones_frame.winfo_ismapped():
@@ -3899,7 +4173,7 @@ class VerniFileV5App:
             elif not is_phone and self.phone_zones_frame.winfo_ismapped():
                 self.phone_zones_frame.pack_forget()
         else:
-            self.filters_btn.config(text="Фильтры ▸")
+            self.filters_btn.config(text="ФИЛЬТРЫ ▸")
             self.filters_panel.pack_forget()
 
     def _draw_progress_bar(self, _event=None):
@@ -3910,8 +4184,7 @@ class VerniFileV5App:
         c.create_rectangle(0, 0, w, h, fill=self.BG_ELEVATED, outline="")
         fill_w = int(w * max(0.0, min(100.0, self._progress_pct)) / 100.0)
         if fill_w > 0:
-            color = self.GREEN if self._progress_done else self.ACCENT
-            c.create_rectangle(0, 0, fill_w, h, fill=color, outline="")
+            c.create_rectangle(0, 0, fill_w, h, fill=self.TEXT_PRIMARY, outline="")
 
     def _on_request_admin(self):
         if relaunch_as_admin():
@@ -4032,10 +4305,13 @@ class VerniFileV5App:
         for name, btn in self._cat_tab_btns.items():
             active = name == cat_name
             btn.config(
-                bg=self.ACCENT_SOFT if active else self.BG_CANVAS,
-                fg=self.ACCENT_TEXT if active else self.TEXT_MUTED,
-                font=(self.ui_font, 9, "bold" if active else "normal"),
+                bg=self.TEXT_PRIMARY if active else self.BG_CANVAS,
+                fg=self.BG_CANVAS if active else self.TEXT_MUTED,
+                font=(self.mono_font, 8, "bold" if active else "normal"),
             )
+            tw = self._cat_tab_wraps.get(name)
+            if tw is not None:
+                tw.config(bg=self.BORDER_STRONG if active else self.BORDER)
         self._rebuild_tree_filtered()
 
     def _matches_filter(self, bucket: str) -> bool:
@@ -4164,11 +4440,11 @@ class VerniFileV5App:
             return
         if self.pause_event.is_set():
             self.pause_event.clear()
-            self.pause_btn.config(text="Пауза")
+            self.pause_btn.config(text="ПАУЗА")
             self.status_var.set("Восстановление продолжено...")
         else:
             self.pause_event.set()
-            self.pause_btn.config(text="Продолжить")
+            self.pause_btn.config(text="ПРОДОЛЖИТЬ")
             self.status_var.set("На паузе.")
 
     def stop_scan(self):
@@ -5590,6 +5866,8 @@ class VerniFileV5App:
         wpd_stalls = 0
         wpd_reconnects = 0
         wpd_crash_retries = 0
+        wpd_rotations = 0
+        wpd_soft_resets = 0
         wpd_ever_worked = False
         wpd_available = True
         wpd_run_idx = 0
@@ -5597,13 +5875,25 @@ class VerniFileV5App:
         wpd_dirs_done = 0
         recent_zero_byte_stalls = []
         wpd_stop_reason = ""
+        # Proactive WPD session rotation: Huawei/EMUI MTP responder wedges after ~10-20 min
+        # (~150-300 transfers) in one unbroken session. Rotating cleanly every 80 files or 5 min
+        # flushes phone & Windows WPD handles before a freeze can ever happen!
+        wpd_max_files_per_session = 80
+        wpd_max_session_sec = 300.0
 
         def _wpd_pct() -> float:
             # Smooth living progress that advances visibly across folders & files
             step_val = (wpd_dirs_done * 0.6) + (wpd_files_processed * 0.35)
             return min(95.0, 5.0 + (step_val % 90.0))
 
-        while wpd_available and not self.stop_flag.is_set() and wpd_stalls < 60 and wpd_reconnects < 30:
+        def _sleep_interruptible(sec: float):
+            end_t = time.monotonic() + max(0.0, sec)
+            while not self.stop_flag.is_set() and time.monotonic() < end_t:
+                time.sleep(min(0.2, max(0.02, end_t - time.monotonic())))
+
+        _win_keep_awake(True)
+        try:
+          while wpd_available and not self.stop_flag.is_set() and wpd_stalls < 120 and wpd_reconnects < 60:
             wpd_run_idx += 1
             run_stage = os.path.join(stage_root, f"wpd_r_{wpd_run_idx}")
             os.makedirs(run_stage, exist_ok=True)
@@ -5624,6 +5914,8 @@ class VerniFileV5App:
                 "doneDirs": sorted(completed_dirs),
                 "existingNS": [f"{nm}|{sz}" for nm, sz in existing_ns],
                 "zones": zones,
+                "maxFilesPerSession": wpd_max_files_per_session,
+                "maxSessionSec": wpd_max_session_sec,
             }
             with open(cfg_file, "w", encoding="utf-8") as cf:
                 json.dump(cfg_payload, cf, ensure_ascii=False)
@@ -5649,6 +5941,7 @@ class VerniFileV5App:
             wpd_empty = False
             wpd_disconnected = False
             wpd_error_run = False
+            wpd_rotate_run = False
             stalled_this_run = False
             stall_reason = ""
 
@@ -5751,6 +6044,10 @@ class VerniFileV5App:
                         elif etype == "WPD_ERROR":
                             _WPD_LAST_ERROR = str(ev.get("err") or "runtime error")
                             wpd_error_run = True
+                            done_signal = True
+                            break
+                        elif etype == "WPD_ROTATE":
+                            wpd_rotate_run = True
                             done_signal = True
                             break
                         elif etype == "WPD_DONE":
@@ -5907,6 +6204,8 @@ class VerniFileV5App:
                                     elif et == "WPD_ERROR":
                                         _WPD_LAST_ERROR = str(ev.get("err") or "runtime error")
                                         wpd_error_run = True
+                                    elif et == "WPD_ROTATE":
+                                        wpd_rotate_run = True
                                     elif et == "WPD_DONE":
                                         completed_cleanly = not self.stop_flag.is_set()
                             except OSError:
@@ -6016,6 +6315,19 @@ class VerniFileV5App:
                 wpd_available = False
                 break
 
+            if wpd_rotate_run:
+                # Proactive clean session rotation — NEVER counts as a stall or error!
+                wpd_rotations += 1
+                recent_zero_byte_stalls.clear()
+                _save_mtp_cp()
+                self._ui_post(
+                    self._update_progress,
+                    _wpd_pct(),
+                    f"Телефон ({mtp_name}): плановое обновление USB-сеанса (#{wpd_rotations}) · Сохранено: {self.found_count}",
+                )
+                _sleep_interruptible(1.8)
+                continue
+
             if stalled_this_run:
                 wpd_stalls += 1
                 if active_try_key:
@@ -6027,18 +6339,42 @@ class VerniFileV5App:
                     blocked_items.add(active_try_key)
 
                     if len(recent_zero_byte_stalls) >= 3:
-                        # Three consecutive 0-byte stalls usually means the phone screen auto-locked
-                        # or USB froze — unblock those innocent files and wait for unlock/reconnect!
+                        # Three consecutive 0-byte stalls = phone MTP responder wedged or screen locked.
+                        # Unblock those innocent files, try automatic software USB/WPD reset (virtual replug)
+                        # before ever bothering the user to touch the cable!
                         for k in recent_zero_byte_stalls:
                             blocked_items.discard(k)
                         recent_zero_byte_stalls.clear()
                         _save_mtp_cp()
                         wpd_reconnects += 1
+                        if is_admin():
+                            wpd_soft_resets += 1
+                            self._ui_post(
+                                self.status_var.set,
+                                f"Телефон ({mtp_name}): авто-сброс USB-соединения (#{wpd_soft_resets}) без выдёргивания кабеля...",
+                            )
+                            reset_ok = _win_soft_reset_wpd_device(mtp_name)
+                            if reset_ok:
+                                _sleep_interruptible(3.5)
+                                self._ui_post(
+                                    self.status_var.set,
+                                    f"Телефон ({mtp_name}): USB обновлён программно · продолжаю (Сохранено: {self.found_count})",
+                                )
+                                continue
+                        else:
+                            # Non-admin clean WPD session cooldown first (gives Huawei MtpService time to release handle)
+                            if wpd_reconnects % 2 == 1:
+                                self._ui_post(
+                                    self.status_var.set,
+                                    f"Телефон ({mtp_name}): пауза сброса USB-сеанса (5с) · Сохранено: {self.found_count}",
+                                )
+                                _sleep_interruptible(5.0)
+                                continue
                         self._ui_post(
                             self.status_var.set,
                             f"Телефон ({mtp_name}): не отвечает (проверьте экран/USB) · жду переподключения...",
                         )
-                        time.sleep(2.0)
+                        _sleep_interruptible(2.0)
                         if self._wait_for_win_mtp_reconnect(mtp_name):
                             continue
                         wpd_stop_reason = "Телефон перестал отвечать — разблокируйте экран и продолжите"
@@ -6051,7 +6387,7 @@ class VerniFileV5App:
                         _wpd_pct(),
                         f"Телефон ({mtp_name}): пропуск «{active_try_name}» ({reason_ru}) · продолжаю (Сохранено: {self.found_count})",
                     )
-                    time.sleep(0.6)
+                    _sleep_interruptible(0.8)
                     continue
                 else:
                     if not wpd_ever_worked:
@@ -6059,6 +6395,17 @@ class VerniFileV5App:
                         _WPD_LAST_ERROR = "WPD initial handshake timeout"
                         wpd_available = False
                         break
+                    # On directory timeout, try software USB reset first if admin before skipping folder
+                    if is_admin() and stall_reason == "dir_timeout" and (wpd_stalls % 2 == 1):
+                        wpd_soft_resets += 1
+                        _save_mtp_cp()
+                        self._ui_post(
+                            self.status_var.set,
+                            f"Телефон ({mtp_name}): авто-сброс USB-сеанса (#{wpd_soft_resets})...",
+                        )
+                        if _win_soft_reset_wpd_device(mtp_name):
+                            _sleep_interruptible(3.5)
+                            continue
                     if last_dir and last_dir.count("/") >= 2:
                         blocked_items.add(last_dir)
                     _save_mtp_cp()
@@ -6068,12 +6415,15 @@ class VerniFileV5App:
                         _wpd_pct(),
                         f"Телефон ({mtp_name}): пропуск зависшей папки «{short_dir}» · продолжаю...",
                     )
-                    time.sleep(0.8)
+                    _sleep_interruptible(1.2)
                     continue
 
             if wpd_disconnected or (wpd_not_found and (wpd_ever_worked or self.found_count > 0)):
                 _save_mtp_cp()
                 wpd_reconnects += 1
+                if is_admin() and wpd_disconnected and _win_soft_reset_wpd_device(mtp_name):
+                    _sleep_interruptible(3.5)
+                    continue
                 if self._wait_for_win_mtp_reconnect(mtp_name):
                     continue
                 wpd_stop_reason = "Телефон не вернулся на связь"
@@ -6091,16 +6441,16 @@ class VerniFileV5App:
                 wpd_available = False
                 break
 
-            if wpd_ever_worked and wpd_crash_retries < 15:
+            if wpd_ever_worked and wpd_crash_retries < 25:
                 wpd_crash_retries += 1
                 if active_try_key:
                     blocked_items.add(active_try_key)
                 _save_mtp_cp()
                 self._ui_post(
                     self.status_var.set,
-                    f"Телефон ({mtp_name}): перезапуск сеанса WPD ({wpd_crash_retries}/15) · Сохранено: {self.found_count}",
+                    f"Телефон ({mtp_name}): перезапуск сеанса WPD ({wpd_crash_retries}/25) · Сохранено: {self.found_count}",
                 )
-                time.sleep(1.0)
+                _sleep_interruptible(1.5)
                 continue
 
             if not wpd_ever_worked:
@@ -6110,6 +6460,8 @@ class VerniFileV5App:
             if not wpd_stop_reason:
                 wpd_stop_reason = "Сеанс WPD завершён — нажмите «Начать восстановление» для продолжения"
             break
+        finally:
+          _win_keep_awake(False)
 
         if self.stop_flag.is_set():
             _save_mtp_cp()
@@ -6826,7 +7178,7 @@ if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
         self._set_btn_enabled(self.start_btn, True)
         self._set_btn_enabled(self.back_btn, True)
         self._set_btn_enabled(self.pause_btn, False)
-        self.pause_btn.config(text="Пауза")
+        self.pause_btn.config(text="ПАУЗА")
         self._set_btn_enabled(self.stop_btn, False)
         if self.found_count > 0:
             self._set_btn_enabled(self.open_btn, True)
@@ -6837,10 +7189,9 @@ if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
             self.pct_var.set("100%")
             self._draw_progress_bar()
             self.status_var.set(f"Готово · Сохранено файлов: {self.found_count} ({format_size(self.recovered_bytes)})")
-            self.done_label.config(
-                text=f"✓ Готово! Восстановлено {self.found_count} файлов ({format_size(self.recovered_bytes)})"
-            )
-            self.done_banner.pack(fill=tk.X, pady=(0, 12), before=self.setup_card)
+            self._done_banner_text = f"[OK] ГОТОВО · ВОССТАНОВЛЕНО {self.found_count} ФАЙЛОВ ({format_size(self.recovered_bytes)})"
+            self.done_label.config(text=self._done_banner_text)
+            self.done_banner.pack(fill=tk.X, pady=(0, 14), before=self.setup_card)
         elif reason and not self.stop_flag.is_set():
             self.status_var.set(f"{reason} · Журнал сохранён · Найдено: {self.found_count}")
         else:
@@ -6870,6 +7221,8 @@ def _run_cli_wpd_worker(cfg_file: str) -> int:
     done_dirs_low = {str(d).lower() for d in (cfg.get("doneDirs") or []) if d}
     existing_ns_low = {str(ns).lower() for ns in (cfg.get("existingNS") or []) if ns}
     zones = cfg.get("zones") or {"messengers": True, "camera": True, "media": True, "other_android": True}
+    max_files_per_session = int(cfg.get("maxFilesPerSession") or 80)
+    max_session_sec = float(cfg.get("maxSessionSec") or 300.0)
 
     def emit(obj: dict):
         if not events_file:
@@ -7042,14 +7395,16 @@ def _run_cli_wpd_worker(cfg_file: str) -> int:
         dl_seq = 0
         consecutive_errors = 0
         disconnected = False
-        last_hb_ts = time.monotonic()
+        rotate_requested = False
+        session_start_ts = time.monotonic()
+        last_hb_ts = session_start_ts
 
         def walk_wpd(node, rel_path: str, depth: int, allow_cache: bool = True):
-            nonlocal dirs_done, items_seen, files_downloaded, dl_seq, consecutive_errors, disconnected, last_hb_ts, fast_stream_disabled
-            if depth > 14 or should_stop() or disconnected:
+            nonlocal dirs_done, items_seen, files_downloaded, dl_seq, consecutive_errors, disconnected, rotate_requested, last_hb_ts, fast_stream_disabled
+            if depth > 14 or should_stop() or disconnected or rotate_requested:
                 return
             wait_if_paused()
-            if should_stop():
+            if should_stop() or rotate_requested:
                 return
             rel_low = rel_path.lower()
             if rel_low in done_dirs_low or rel_low in skip_low:
@@ -7101,10 +7456,10 @@ def _run_cli_wpd_worker(cfg_file: str) -> int:
             dir_items.sort(key=lambda pair: _phone_dir_priority(pair[0], rel_path))
 
             for iname, item in file_items:
-                if should_stop() or disconnected:
+                if should_stop() or disconnected or rotate_requested:
                     return
                 wait_if_paused()
-                if should_stop():
+                if should_stop() or rotate_requested:
                     return
 
                 items_seen += 1
@@ -7240,18 +7595,28 @@ def _run_cli_wpd_worker(cfg_file: str) -> int:
                 if files_downloaded % 20 == 0:
                     gc.collect()
 
+                # Proactive WPD session rotation before Huawei/EMUI MTP responder leaks handles (~10-20 min)
+                session_elapsed = time.monotonic() - session_start_ts
+                if (
+                    (max_files_per_session > 0 and files_downloaded >= max_files_per_session)
+                    or (max_session_sec > 0 and files_downloaded >= 5 and session_elapsed >= max_session_sec)
+                ):
+                    rotate_requested = True
+                    emit({"t": "WPD_ROTATE", "files": files_downloaded, "sec": round(session_elapsed, 1)})
+                    return
+
             for iname, item in dir_items:
-                if should_stop() or disconnected:
+                if should_stop() or disconnected or rotate_requested:
                     return
                 next_rel = f"{rel_path}/{iname}" if rel_path else iname
                 walk_wpd(item, next_rel, depth + 1, allow_cache=allow_cache)
 
-            if not should_stop() and not disconnected:
+            if not should_stop() and not disconnected and not rotate_requested:
                 done_dirs_low.add(rel_low)
                 emit({"t": "DONE_DIR", "rel": rel_path})
 
         for st in top_children:
-            if should_stop() or disconnected:
+            if should_stop() or disconnected or rotate_requested:
                 break
             st_name = str(safe_attr(st, "name", "") or "Память телефона")
             emit({"t": "HB", "seen": items_seen, "rel": st_name})
@@ -7303,23 +7668,23 @@ def _run_cli_wpd_worker(cfg_file: str) -> int:
 
             if zones.get("messengers"):
                 for top_m in ("telegram", "whatsapp", "viber", "vk"):
-                    if top_m in root_map and not should_stop() and not disconnected:
+                    if top_m in root_map and not should_stop() and not disconnected and not rotate_requested:
                         nm, node = root_map[top_m]
                         walk_wpd(node, f"{st_name}/{nm}", 1, allow_cache=True)
                 for pnm, pkg_it, prel in messenger_pkgs:
-                    if should_stop() or disconnected:
+                    if should_stop() or disconnected or rotate_requested:
                         break
                     walk_wpd(pkg_it, prel, 3, allow_cache=True)
 
             if zones.get("camera"):
                 for top_c in ("dcim", "camera"):
-                    if top_c in root_map and not should_stop() and not disconnected:
+                    if top_c in root_map and not should_stop() and not disconnected and not rotate_requested:
                         nm, node = root_map[top_c]
                         walk_wpd(node, f"{st_name}/{nm}", 1, allow_cache=True)
 
             if zones.get("media"):
                 for top_med in ("screenshots", "pictures", "movies", "recordings", "download", "downloads", "documents", "huawei", "music"):
-                    if top_med in root_map and not should_stop() and not disconnected:
+                    if top_med in root_map and not should_stop() and not disconnected and not rotate_requested:
                         nm, node = root_map[top_med]
                         walk_wpd(node, f"{st_name}/{nm}", 1, allow_cache=True)
 
@@ -7332,15 +7697,15 @@ def _run_cli_wpd_worker(cfg_file: str) -> int:
                 for nm, node in root_dirs:
                     if nm.lower() in handled_roots or nm.lower() in hard_skip_dirs:
                         continue
-                    if should_stop() or disconnected:
+                    if should_stop() or disconnected or rotate_requested:
                         break
                     walk_wpd(node, f"{st_name}/{nm}", 1, allow_cache=False)
                 for pnm, pkg_it, prel in other_android_pkgs:
-                    if should_stop() or disconnected:
+                    if should_stop() or disconnected or rotate_requested:
                         break
                     walk_wpd(pkg_it, prel, 3, allow_cache=False)
 
-        if not should_stop() and not disconnected:
+        if not should_stop() and not disconnected and not rotate_requested:
             emit({"t": "WPD_DONE", "dirs": dirs_done, "seen": items_seen, "files": files_downloaded})
         return 0
     except Exception as exc:

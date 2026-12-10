@@ -1,12 +1,12 @@
 import React, { useState } from 'react';
-import { Download, Copy, Check, Monitor, Terminal, ShieldCheck, CheckCircle2 } from 'lucide-react';
+import { Download, Copy, Check, Monitor, Terminal, ShieldCheck } from 'lucide-react';
 import {
   PackageVersion,
   TargetOS,
   V2_HIGHLIGHTS,
   V3_HIGHLIGHTS,
   V4_HIGHLIGHTS,
-  V5_HIGHLIGHTS,
+  V8_HIGHLIGHTS,
   buildOsPackageZip,
   getMainScriptSource,
   getOsSpec,
@@ -14,25 +14,26 @@ import {
 
 export const DesktopBuildsView: React.FC = () => {
   const [selectedOs, setSelectedOs] = useState<TargetOS>('windows');
-  const [version, setVersion] = useState<PackageVersion>('v5');
+  const [version, setVersion] = useState<PackageVersion>('v8');
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [showSource, setShowSource] = useState(false);
 
   const spec = getOsSpec(selectedOs, version);
   const scriptSource = getMainScriptSource(version);
   const versionLabel =
-    version === 'v5'
-      ? 'Версия 5.0'
+    version === 'v8'
+      ? 'VERSION 8.0'
       : version === 'v4'
-      ? 'Версия 4.0'
+      ? 'VERSION 4.0'
       : version === 'v3'
-      ? 'Версия 3.0'
+      ? 'VERSION 3.0'
       : version === 'v2'
-      ? 'Версия 2.0'
-      : 'Версия 1.0';
+      ? 'VERSION 2.0'
+      : 'VERSION 1.0';
+
   const activeHighlights =
-    version === 'v5'
-      ? V5_HIGHLIGHTS
+    version === 'v8'
+      ? V8_HIGHLIGHTS
       : version === 'v4'
       ? V4_HIGHLIGHTS
       : version === 'v3'
@@ -64,31 +65,38 @@ export const DesktopBuildsView: React.FC = () => {
   };
 
   return (
-    <div className="max-w-5xl mx-auto px-6 py-8">
-      <div className="mb-7">
-        <h1 className="text-2xl sm:text-3xl font-bold text-slate-100 tracking-tight text-balance">
-          Оффлайн-версии для Windows, macOS и Linux
+    <div className="max-w-[1240px] mx-auto px-4 sm:px-6 py-10">
+      {/* Header */}
+      <div className="mb-8">
+        <div className="inline-flex items-center gap-2 border border-[var(--text-heading)] px-2 py-1 text-[11px] font-bold uppercase tracking-wider mb-4">
+          <span className="bg-[var(--text-heading)] text-[var(--bg-main)] px-1.5 py-0.5">DESKTOP</span>
+          <span className="text-[var(--text-heading)]">WIN / MACOS / LINUX · OFFLINE</span>
+        </div>
+        <h1 className="text-3xl sm:text-5xl font-extrabold text-[var(--text-heading)] tracking-[-0.07em] leading-[0.98]">
+          Настольная программа
         </h1>
-        <p className="text-sm sm:text-base text-slate-400 mt-2 max-w-2xl leading-relaxed">
-          Лазарь 5.0 — полностью оффлайн-программа для восстановления фото, видео и любых файлов с компьютера, телефона, флешек и дисков. Простой интерфейс в 2 экрана, мгновенный запуск и умная сортировка по папкам.
+        <p className="mt-4 pl-4 border-l-[3px] border-[var(--text-heading)] text-sm sm:text-base text-[var(--text-main)] max-w-2xl leading-relaxed">
+          Лазарь v8.0 — автономная утилита для дисков ПК, флешек, SD-карт и телефонов Android/Huawei. Авторотация USB-сеанса устраняет подвисания каждые 10–20 минут без передёргивания кабеля.
         </p>
       </div>
 
-      {/* OS + Version Selectors */}
-      <div className="flex flex-wrap items-center justify-between gap-4 mb-7">
-        <div className="inline-flex items-center gap-1 p-1 bg-slate-900 border border-slate-800 rounded-xl">
-          {(['windows', 'macos', 'linux'] as TargetOS[]).map((osKey) => {
+      {/* OS + Version Selectors (sharp joined terminal tabs) */}
+      <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
+        <div className="inline-flex border border-[var(--text-heading)] bg-[var(--bg-main)]">
+          {(['windows', 'macos', 'linux'] as TargetOS[]).map((osKey, idx) => {
             const active = selectedOs === osKey;
-            const label = osKey === 'windows' ? 'Windows' : osKey === 'macos' ? 'macOS' : 'Linux';
+            const label = osKey === 'windows' ? 'WINDOWS' : osKey === 'macos' ? 'MACOS' : 'LINUX';
             return (
               <button
                 key={osKey}
                 type="button"
                 onClick={() => setSelectedOs(osKey)}
-                className={`px-5 py-2 text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-500 ${
+                className={`px-5 py-2.5 text-xs font-bold tracking-wider transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  idx > 0 ? 'border-l border-[var(--text-heading)]' : ''
+                } ${
                   active
-                    ? 'bg-slate-800 text-slate-100'
-                    : 'text-slate-400 hover:text-slate-200'
+                    ? 'bg-[var(--text-heading)] text-[var(--bg-main)]'
+                    : 'bg-[var(--bg-main)] text-[var(--text-heading)] hover:bg-[var(--bg-surface-elevated)]'
                 }`}
               >
                 {label}
@@ -97,24 +105,26 @@ export const DesktopBuildsView: React.FC = () => {
           })}
         </div>
 
-        <div className="inline-flex items-center gap-1 p-1 bg-slate-900 border border-slate-800 rounded-xl overflow-x-auto">
+        <div className="inline-flex border border-[var(--text-heading)] bg-[var(--bg-main)] overflow-x-auto">
           {(
             [
-              { id: 'v5', label: 'Версия 5.0 (новая)' },
+              { id: 'v8', label: 'v8.0 (CURRENT)' },
               { id: 'v4', label: 'v4.0' },
               { id: 'v3', label: 'v3.0' },
               { id: 'v2', label: 'v2.0' },
               { id: 'v1', label: 'v1.0' },
             ] as { id: PackageVersion; label: string }[]
-          ).map((item) => (
+          ).map((item, idx) => (
             <button
               key={item.id}
               type="button"
               onClick={() => setVersion(item.id)}
-              className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+              className={`px-3.5 py-2.5 text-xs font-bold tracking-wider transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                idx > 0 ? 'border-l border-[var(--border-light)]' : ''
+              } ${
                 version === item.id
-                  ? 'bg-blue-600 text-white'
-                  : 'text-slate-400 hover:text-slate-200'
+                  ? 'bg-[var(--text-heading)] text-[var(--bg-main)]'
+                  : 'bg-[var(--bg-main)] text-[var(--text-muted)] hover:text-[var(--text-heading)]'
               }`}
             >
               {item.label}
@@ -123,22 +133,27 @@ export const DesktopBuildsView: React.FC = () => {
         </div>
       </div>
 
-      {/* What's new summary */}
+      {/* What's new dossier */}
       {activeHighlights && (
-        <div className="bg-[#111827] border border-slate-800 rounded-xl p-6 mb-6">
-          <h2 className="text-sm font-semibold text-slate-100 mb-3.5">
-            {version === 'v5'
-              ? 'Что нового в Лазарь v5.0'
+        <div className="c33-card p-6 mb-6">
+          <h2 className="c33-heading-prefix text-xs font-bold uppercase tracking-wider text-[var(--text-heading)] mb-4">
+            {version === 'v8'
+              ? 'ЧТО НОВОГО В ЛАЗАРЬ v8.0'
               : version === 'v4'
-              ? 'Возможности Версии 4.0'
+              ? 'ВОЗМОЖНОСТИ ВЕРСИИ 4.0'
               : version === 'v3'
-              ? 'Возможности Версии 3.0'
-              : 'Возможности Версии 2.0'}
+              ? 'ВОЗМОЖНОСТИ ВЕРСИИ 3.0'
+              : 'ВОЗМОЖНОСТИ ВЕРСИИ 2.0'}
           </h2>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-2.5">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-3">
             {activeHighlights.map((item, idx) => (
-              <div key={idx} className="flex items-start gap-2.5 text-xs sm:text-sm text-slate-300 leading-relaxed">
-                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+              <div
+                key={idx}
+                className="flex items-start gap-3 text-xs sm:text-sm text-[var(--text-main)] leading-relaxed pt-2 border-t border-dashed border-[var(--border-light)]"
+              >
+                <span className="text-[11px] font-bold text-[var(--text-muted)] tabular-nums shrink-0 mt-0.5">
+                  {String(idx + 1).padStart(2, '0')}
+                </span>
                 <span>{item}</span>
               </div>
             ))}
@@ -146,43 +161,55 @@ export const DesktopBuildsView: React.FC = () => {
         </div>
       )}
 
-      {/* Main OS Card */}
-      <div className="bg-[#111827] border border-slate-800 rounded-xl overflow-hidden">
-        <div className="p-6 sm:p-8 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-6">
+      {/* Main OS Terminal Window */}
+      <div className="c33-card">
+        <div className="px-5 py-2.5 bg-[var(--text-heading)] text-[var(--bg-main)] flex items-center justify-between text-xs font-bold uppercase tracking-wider">
+          <span>
+            PACKAGE // LAZARUS_{version.toUpperCase()}_{spec.name.toUpperCase()}
+          </span>
+          <span>{spec.arch} · 0 BYTES NET</span>
+        </div>
+
+        <div className="p-6 sm:p-8 border-b border-[var(--text-heading)] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-6">
           <div>
-            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400 mb-1.5">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)] uppercase mb-2">
               <span>{versionLabel}</span>
-              <span aria-hidden="true">·</span>
+              <span aria-hidden="true">/</span>
               <span>{spec.arch}</span>
-              <span aria-hidden="true">·</span>
-              <span>Без интернета</span>
+              <span aria-hidden="true">/</span>
+              <span>OFFLINE</span>
             </div>
-            <h2 className="text-xl font-bold text-slate-100">
+            <h2 className="text-2xl font-extrabold text-[var(--text-heading)] tracking-[-0.05em]">
               Лазарь {version} для {spec.name}
             </h2>
-            <p className="text-sm text-slate-400 mt-1">{spec.subtitle}</p>
+            <p className="text-xs sm:text-sm text-[var(--text-main)] mt-1.5 max-w-2xl leading-relaxed">
+              {spec.subtitle}
+            </p>
           </div>
 
           <button
             type="button"
             onClick={() => handleDownloadPackage(selectedOs, version)}
-            className="inline-flex items-center justify-center gap-2.5 px-6 py-3 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-500"
+            className="c33-btn-primary inline-flex items-center justify-center gap-2.5 px-6 py-3.5 text-xs uppercase tracking-wider whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-4 h-4" />
-            Скачать {version} для {spec.name} (.zip)
+            Скачать {version} · {spec.name} (.zip)
           </button>
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-slate-800">
+        <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-[var(--text-heading)]">
           {/* Steps */}
           <div className="lg:col-span-7 p-6 sm:p-8">
-            <h3 className="text-sm font-semibold text-slate-100 mb-4">
-              Как запустить оффлайн за 1 минуту
+            <h3 className="c33-heading-prefix text-xs font-bold uppercase tracking-wider text-[var(--text-heading)] mb-5">
+              БЫСТРЫЙ СТАРТ (ОФФЛАЙН)
             </h3>
             <ol className="space-y-4">
               {spec.steps.map((step, index) => (
-                <li key={index} className="flex items-start gap-3.5 text-sm text-slate-300 leading-relaxed">
-                  <span className="w-6 h-6 rounded-md bg-slate-800 border border-slate-700 text-slate-200 font-mono text-xs font-semibold flex items-center justify-center shrink-0 mt-0.5 tabular-nums">
+                <li
+                  key={index}
+                  className="flex items-start gap-3.5 text-xs sm:text-sm text-[var(--text-main)] leading-relaxed"
+                >
+                  <span className="w-6 h-6 border border-[var(--text-heading)] text-[var(--text-heading)] text-xs font-bold flex items-center justify-center shrink-0 mt-0.5 tabular-nums">
                     {index + 1}
                   </span>
                   <span>{step}</span>
@@ -190,33 +217,33 @@ export const DesktopBuildsView: React.FC = () => {
               ))}
             </ol>
 
-            <div className="mt-6 pt-5 border-t border-slate-800">
+            <div className="mt-6 pt-5 border-t border-dashed border-[var(--border-light)]">
               <button
                 type="button"
                 onClick={() => setShowSource((v) => !v)}
-                className="text-xs font-semibold text-blue-400 hover:text-blue-300 transition-colors"
+                className="text-xs font-bold uppercase tracking-wider text-[var(--text-heading)] underline underline-offset-4 hover:opacity-75 transition-opacity cursor-pointer"
               >
                 {showSource
-                  ? 'Скрыть команды терминала и код'
-                  : 'Для опытных пользователей: команда запуска и исходный код →'}
+                  ? 'Скрыть команду запуска и исходный код'
+                  : 'Для разработчиков: команда CLI и исходный код →'}
               </button>
 
               {showSource && (
-                <div className="mt-4 space-y-3">
-                  <div className="flex items-center justify-between gap-3 bg-[#0B1120] border border-slate-800 text-slate-100 rounded-lg px-4 py-2.5 font-mono text-xs">
+                <div className="mt-4">
+                  <div className="flex items-center justify-between gap-3 bg-[var(--bg-surface-elevated)] border border-[var(--text-heading)] text-[var(--text-heading)] px-4 py-2.5 text-xs">
                     <div className="flex items-center gap-2.5 min-w-0">
-                      <Terminal className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <Terminal className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
                       <code className="truncate">{spec.quickCommand}</code>
                     </div>
                     <button
                       type="button"
                       onClick={handleCopyCommand}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-sans font-medium text-slate-200 hover:text-white bg-slate-800 hover:bg-slate-700 rounded transition-colors whitespace-nowrap shrink-0"
+                      className="c33-btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] uppercase whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       {copiedCmd ? (
                         <>
-                          <Check className="w-3.5 h-3.5 text-emerald-400" />
-                          Скопировано
+                          <Check className="w-3.5 h-3.5" />
+                          OK
                         </>
                       ) : (
                         <>
@@ -232,31 +259,31 @@ export const DesktopBuildsView: React.FC = () => {
           </div>
 
           {/* Requirements & Safety */}
-          <div className="lg:col-span-5 p-6 sm:p-8 bg-slate-900/50 flex flex-col justify-between gap-6">
+          <div className="lg:col-span-5 p-6 sm:p-8 bg-[var(--bg-surface-elevated)] flex flex-col justify-between gap-6">
             <div>
-              <h3 className="text-sm font-semibold text-slate-100 mb-3">
-                Что внутри и что нужно
+              <h3 className="c33-heading-prefix text-xs font-bold uppercase tracking-wider text-[var(--text-heading)] mb-4">
+                СОСТАВ АРХИВА И ТРЕБОВАНИЯ
               </h3>
-              <div className="text-xs text-slate-400 space-y-1.5 font-mono mb-5">
-                <div>• {spec.launcherFile}</div>
-                <div>• {spec.mainScriptFile}</div>
-                <div>• {spec.builderFile}</div>
-                <div>• README_{spec.name}_{version}.txt</div>
+              <div className="text-xs text-[var(--text-heading)] space-y-1.5 mb-5 p-3 border border-dashed border-[var(--border-light)] bg-[var(--bg-main)]">
+                <div>./{spec.launcherFile}</div>
+                <div>./{spec.mainScriptFile}</div>
+                <div>./{spec.builderFile}</div>
+                <div>./README_{spec.name}_{version}.txt</div>
               </div>
 
-              <ul className="space-y-2 text-sm text-slate-300">
+              <ul className="space-y-2.5 text-xs sm:text-sm text-[var(--text-main)]">
                 {spec.requirements.map((req, idx) => (
                   <li key={idx} className="flex items-start gap-2">
-                    <span className="text-slate-500 mt-0.5">—</span>
+                    <span className="text-[var(--text-muted)] mt-0.5">—</span>
                     <span>{req}</span>
                   </li>
                 ))}
               </ul>
             </div>
 
-            <div className="pt-4 border-t border-slate-800">
-              <div className="flex items-start gap-2.5 text-xs text-slate-400 leading-relaxed">
-                <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+            <div className="pt-4 border-t border-dashed border-[var(--border-light)]">
+              <div className="flex items-start gap-2.5 text-xs text-[var(--text-muted)] leading-relaxed">
+                <ShieldCheck className="w-4 h-4 text-[var(--text-heading)] shrink-0 mt-0.5" />
                 <span>{spec.safetyNote}</span>
               </div>
             </div>
@@ -264,39 +291,41 @@ export const DesktopBuildsView: React.FC = () => {
         </div>
 
         {showSource && (
-          <div className="border-t border-slate-800 bg-[#070B14] p-6 overflow-x-auto max-h-[420px]">
-            <div className="flex items-center gap-2 text-xs text-slate-400 mb-3">
+          <div className="border-t border-[var(--text-heading)] bg-[var(--bg-main)] p-6 overflow-x-auto max-h-[420px]">
+            <div className="flex items-center gap-2 text-xs text-[var(--text-muted)] uppercase mb-3">
               <Monitor className="w-4 h-4" />
-              <span>Исходный код: {spec.mainScriptFile}</span>
+              <span>SOURCE // {spec.mainScriptFile}</span>
             </div>
-            <pre className="font-mono text-xs text-slate-300 leading-relaxed">
+            <pre className="text-xs text-[var(--text-main)] leading-relaxed">
               {scriptSource}
             </pre>
           </div>
         )}
       </div>
 
-      {/* Quick download strip for all three platforms */}
-      <div className="mt-6 grid grid-cols-1 md:grid-cols-3 gap-4">
+      {/* Joined 3-column quick download strip (coren33.com grid anatomy) */}
+      <div className="mt-6 grid grid-cols-1 md:grid-cols-3 border-t border-l border-[var(--text-heading)] bg-[var(--bg-main)]">
         {(['windows', 'macos', 'linux'] as TargetOS[]).map((osKey) => {
           const item = getOsSpec(osKey, version);
           return (
             <div
               key={osKey}
-              className="bg-[#111827] border border-slate-800 rounded-xl p-5 flex items-center justify-between gap-4"
+              className="border-r border-b border-[var(--text-heading)] p-5 flex items-center justify-between gap-4"
             >
               <div className="min-w-0">
-                <div className="text-sm font-semibold text-slate-100">
-                  {item.name} ({version})
+                <div className="text-sm font-bold uppercase text-[var(--text-heading)]">
+                  {item.name} · {version}
                 </div>
-                <div className="text-xs text-slate-400 truncate mt-0.5 font-mono">{item.launcherFile}</div>
+                <div className="text-xs text-[var(--text-muted)] truncate mt-1">
+                  ./{item.launcherFile}
+                </div>
               </div>
               <button
                 type="button"
                 onClick={() => handleDownloadPackage(osKey, version)}
-                className="px-3.5 py-2 text-xs font-semibold text-slate-200 hover:text-white bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                className="c33-btn-secondary px-3.5 py-2 text-xs uppercase whitespace-nowrap shrink-0 cursor-pointer"
               >
-                Скачать .zip
+                .ZIP ↓
               </button>
             </div>
           );

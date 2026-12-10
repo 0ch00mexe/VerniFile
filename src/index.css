@@ -1,35 +1,184 @@
 @import "tailwindcss";
 
-@theme {
-  --font-display: "Segoe UI", -apple-system, BlinkMacSystemFont, "Ubuntu", "Noto Sans", system-ui, sans-serif;
-  --font-sans: "Segoe UI", -apple-system, BlinkMacSystemFont, "Ubuntu", "Noto Sans", system-ui, sans-serif;
-  --font-mono: "Cascadia Mono", "SF Mono", "Ubuntu Mono", Consolas, ui-monospace, monospace;
+/* ==========================================================================
+   ЛАЗАРЬ v8.0 // Unified Monochrome Terminal Design System (coren33.com)
+   ========================================================================== */
+
+:root,
+[data-theme="light"] {
+  --bg-main: #ffffff;
+  --bg-surface: #ffffff;
+  --bg-surface-elevated: #f2f2f2;
+  --text-heading: #050505;
+  --text-main: #171717;
+  --text-muted: #696969;
+  --border-light: #c9c9c9;
+  --border-active: #000000;
+  --primary: #000000;
+  --primary-hover: #252525;
+  --danger: #b91c1c;
+  --danger-border: #dc2626;
+  --grid-line: rgba(5, 5, 5, 0.05);
+}
+
+[data-theme="dark"] {
+  --bg-main: #050505;
+  --bg-surface: #050505;
+  --bg-surface-elevated: #141414;
+  --text-heading: #ffffff;
+  --text-main: #e8e8e8;
+  --text-muted: #8e8e8e;
+  --border-light: #3a3a3a;
+  --border-active: #ffffff;
+  --primary: #ffffff;
+  --primary-hover: #d8d8d8;
+  --danger: #fca5a5;
+  --danger-border: #ef4444;
+  --grid-line: rgba(255, 255, 255, 0.05);
+}
+
+[data-theme="matrix"] {
+  --bg-main: #030804;
+  --bg-surface: #030804;
+  --bg-surface-elevated: #08140b;
+  --text-heading: #00ff66;
+  --text-main: #c8f7d6;
+  --text-muted: #5c9e70;
+  --border-light: #184226;
+  --border-active: #00ff66;
+  --primary: #00ff66;
+  --primary-hover: #00cc52;
+  --danger: #fca5a5;
+  --danger-border: #ef4444;
+  --grid-line: rgba(0, 255, 102, 0.07);
 }
 
 @layer base {
-  html {
-    font-family: var(--font-sans);
-    scroll-behavior: smooth;
-    color-scheme: dark;
-    background-color: #0b1120;
-    color: #f1f5f9;
+  * {
+    box-shadow: none !important;
+    border-radius: 0 !important;
   }
 
-  h1, h2, h3, h4 {
-    font-family: var(--font-display);
-    letter-spacing: -0.015em;
+  html {
+    background-color: var(--bg-main);
+    color: var(--text-main);
   }
 
   body {
-    letter-spacing: 0.005em;
+    background-color: var(--bg-main);
+    background-image:
+      linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+    background-size: 32px 32px;
+    color: var(--text-main);
+    font-family: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+    letter-spacing: -0.03em;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font-family: inherit;
+  }
+
+  ::selection {
+    background-color: var(--text-heading);
+    color: var(--bg-main);
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
+.c33-btn-primary {
+  background-color: var(--text-heading);
+  color: var(--bg-main);
+  border: 1px solid var(--text-heading);
+  font-weight: 700;
+  transition: background-color 120ms linear, color 120ms linear;
+}
+
+.c33-btn-primary:hover:not(:disabled) {
+  background-color: var(--bg-main);
+  color: var(--text-heading);
+}
+
+.c33-btn-secondary {
+  background-color: var(--bg-main);
+  color: var(--text-heading);
+  border: 1px solid var(--text-heading);
+  font-weight: 600;
+  transition: background-color 120ms linear, color 120ms linear;
+}
+
+.c33-btn-secondary:hover:not(:disabled) {
+  background-color: var(--text-heading);
+  color: var(--bg-main);
+}
+
+.c33-btn-muted {
+  background-color: var(--bg-main);
+  color: var(--text-main);
+  border: 1px solid var(--border-light);
+  font-weight: 600;
+  transition: background-color 120ms linear, color 120ms linear, border-color 120ms linear;
+}
+
+.c33-btn-muted:hover:not(:disabled) {
+  border-color: var(--text-heading);
+  background-color: var(--text-heading);
+  color: var(--bg-main);
+}
+
+.c33-btn-danger {
+  background-color: var(--bg-main);
+  color: var(--danger);
+  border: 1px solid var(--danger-border);
+  font-weight: 700;
+  transition: background-color 120ms linear, color 120ms linear;
+}
+
+.c33-btn-danger:hover:not(:disabled) {
+  background-color: var(--danger-border);
+  color: #ffffff;
+}
+
+.c33-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--text-heading);
+}
+
+.c33-card-subtle {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-light);
+}
+
+.c33-nav-link::before {
+  content: './';
+  color: var(--text-muted);
+}
+
+.c33-nav-link:hover {
+  color: var(--text-heading);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+.c33-heading-prefix::before {
+  content: '> ';
+  color: var(--text-muted);
+}
+
+@keyframes c33-blink {
+  50% {
+    opacity: 0;
   }
+}
+
+.c33-cursor {
+  display: inline-block;
+  width: 0.55rem;
+  height: 1rem;
+  vertical-align: middle;
+  background-color: var(--text-heading);
+  animation: c33-blink 1s steps(1) infinite;
 }

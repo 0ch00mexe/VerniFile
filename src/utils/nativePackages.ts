@@ -1,12 +1,12 @@
 import { buildZipBlob } from './zipBuilder';
-import vernifileV5Source from '../../desktop/vernifile_v5.py?raw';
+import vernifileV8Source from '../../desktop/vernifile_v5.py?raw';
 import vernifileV4Source from '../../desktop/vernifile_v4.py?raw';
 import vernifileV3Source from '../../desktop/vernifile_v3.py?raw';
 import vernifileV2Source from '../../desktop/vernifile_v2.py?raw';
 import vernifileV1Source from '../../desktop/vernifile_desktop.py?raw';
 
 export type TargetOS = 'windows' | 'macos' | 'linux';
-export type PackageVersion = 'v5' | 'v4' | 'v3' | 'v2' | 'v1';
+export type PackageVersion = 'v8' | 'v4' | 'v3' | 'v2' | 'v1';
 
 export interface OsPackageSpec {
   id: TargetOS;
@@ -23,22 +23,22 @@ export interface OsPackageSpec {
   safetyNote: string;
 }
 
-export const V5_HIGHLIGHTS: string[] = [
-  'Полностью новый спокойный интерфейс в 2 экрана: визуальные карточки носителей без лишнего текста + сфокусированный экран восстановления',
-  'Мгновенный запуск без зависаний: потокобезопасная очередь UI, быстрый предпросмотр уже сохранённых файлов и автоопределение дисков за миллисекунды',
-  'Этап 0 для ПК: чтение корзины Windows ($Recycle.Bin с восстановлением исходных имён из $I-метаданных), затем NTFS $MFT и глубокий поиск до 64 ГБ',
-  'Запуск с правами администратора в 1 клик прямо из окна и автоматический выбор безопасного диска для сохранения',
-  'Умная сортировка без свалки: отдельно Фото с камеры, Скриншоты, Картинки, Мессенджеры (Telegram/WhatsApp/VK), Записи экрана и Видео',
-  'Контекстные фильтры и двойной клик для мгновенного открытия найденных файлов прямо во время работы',
+export const V8_HIGHLIGHTS: string[] = [
+  'Единый терминальный дизайн в стиле coren33.com: чёткие 1px рамки, строгая типографика и переключатель ◐ трёх тем (DARK / MATRIX зелёная / LIGHT) прямо в окне',
+  'Авторотация USB/WPD-сеанса каждые 80 файлов или 5 минут — телефон Huawei/Android больше не зависает каждые 10–20 минут и не требует передёргивать кабель',
+  'Программный авто-сброс USB (виртуальное переподключение WPD при правах администратора) + защита Windows от сна и отключения питания USB-портов',
+  '100× более быстрая прямая потоковая выгрузка файлов по Windows WPD ISequentialStream без единого всплывающего окна Проводника',
+  'Полная совместимость журнала с v5.0: если восстановление уже шло в папке на диске, Лазарь v8.0 продолжит точно с того же места без дублей',
+  'Корзина Windows ($Recycle.Bin), NTFS $MFT, глубокий поиск видео до 64 ГБ и умная сортировка (Фото, Скриншоты, Картинки, Мессенджеры, Видео)',
 ];
 
 export const V4_HIGHLIGHTS: string[] = [
-  'Новая тёмная тема с нативной тёмной рамкой окна Windows и живыми счётчиками по каждой категории',
+  'Тёмная тема с нативной тёмной рамкой окна Windows и живыми счётчиками по каждой категории',
   'Умная сортировка без свалки в кучу: отдельно «Фото с камеры», «Скриншоты», «Картинки», «Записи экрана», «Видео с камеры», «Видео и ролики» и «Мессенджеры»',
   'Прямой доступ к кэшу мессенджеров на Android: Android/data/org.telegram.messenger/cache, WhatsApp, Viber, VK и Instagram идут в первую очередь',
   'Переключатели «Зоны телефона»: можно в один клик запустить поиск только по кэшу Telegram/WhatsApp/VK или по камере и скриншотам',
-  'Железобетонный MTP для телефонов: при выдёргивании кабеля или сне экрана журнал НЕ стирается, программа ждёт переподключения и не качает уже спасённые файлы заново',
-  'Полный гибридный движок для дисков и флешек: NTFS $MFT + потоковое восстановление видео до 64 ГБ, пауза, ETA и защита от переполнения диска',
+  'Автосохранение прогресса MTP: при выдёргивании кабеля или сне экрана журнал не стирается',
+  'Полный гибридный движок для дисков и флешек: NTFS $MFT + потоковое восстановление видео до 64 ГБ, пауза и защита от переполнения диска',
 ];
 
 export const V3_HIGHLIGHTS: string[] = [
@@ -47,7 +47,7 @@ export const V3_HIGHLIGHTS: string[] = [
   'Подключи что угодно: флешки, SD-карты, внешние и внутренние HDD/SSD, Android и локальные копии iPhone',
   'Тихое автоопределение USB без единого мигания чёрного окна терминала на Windows (Win32 API)',
   'Пауза и продолжение, реальная скорость (МБ/с), прогноз времени и защита от переполнения диска сохранения',
-  'Автопродолжение при обрыве провода на любом гигабайте и явная зелёная галочка завершения ✓',
+  'Автопродолжение при обрыве провода на любом гигабайте и явная отметка завершения',
 ];
 
 export const V2_HIGHLIGHTS: string[] = [
@@ -60,15 +60,15 @@ export const V2_HIGHLIGHTS: string[] = [
 
 export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec {
   const suffix =
-    version === 'v5' ? '_v5' : version === 'v4' ? '_v4' : version === 'v3' ? '_v3' : version === 'v2' ? '_v2' : '';
+    version === 'v8' ? '_v8' : version === 'v4' ? '_v4' : version === 'v3' ? '_v3' : version === 'v2' ? '_v2' : '';
 
   if (os === 'windows') {
     return {
       id: 'windows',
       name: 'Windows',
       subtitle:
-        version === 'v5'
-          ? 'Версия 5.0 · Визуальные карточки носителей, Корзина ПК + NTFS MFT + глубокий поиск, кэш Telegram/WhatsApp и мгновенный старт'
+        version === 'v8'
+          ? 'Версия 8.0 · Дизайн coren33.com (◐ тёмная/светлая), авторотация USB-сеанса без зависаний Huawei/Android, прямой WPD, Корзина + NTFS MFT'
           : version === 'v4'
           ? 'Версия 4.0 · Тёмная тема, умная сортировка (Скрины/Фото/Картинки/TG), кэш Android, WPD MTP и NTFS MFT'
           : version === 'v3'
@@ -84,16 +84,16 @@ export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec 
       builderFile: `Собрать_EXE${suffix}.bat`,
       requirements: [
         'Windows 10 или Windows 11 (интернет не нужен)',
-        'Готовый .exe из GitHub Releases или Python 3.10+ (для WPD MTP: comtypes)',
-        'Запуск от имени администратора для прямого доступа к флешкам и дискам',
+        'Готовый Lazarus_v8_Windows.exe из GitHub Releases или Python 3.10+ (для WPD: comtypes)',
+        'Запуск от имени администратора для прямого доступа к дискам и программного авто-сброса USB',
       ],
       steps: [
         'Распакуйте архив на рабочий стол или другой диск (не на тот носитель, который восстанавливаете).',
         `Подключите телефон (режим «Передача файлов»), флешку или HDD/SSD и откройте Запуск_Windows${suffix}.bat от имени администратора.`,
-        'Выберите носитель, отметьте нужные зоны (например, кэш Telegram/WhatsApp) и нажмите «Начать восстановление».',
+        'Выберите носитель, проверьте папку сохранения на другом диске и нажмите «НАЧАТЬ ВОССТАНОВЛЕНИЕ».',
       ],
       safetyNote:
-        'Работает строго оффлайн без сетевых модулей. При обрыве кабеля прогресс сохраняется, а уже найденные в папке назначения файлы не скачиваются повторно.',
+        'Работает строго оффлайн без сетевых модулей. При обрыве кабеля или плановом обновлении USB-сеанса прогресс сохраняется, а уже найденные файлы не скачиваются повторно.',
     };
   }
 
@@ -102,8 +102,8 @@ export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec 
       id: 'macos',
       name: 'macOS',
       subtitle:
-        version === 'v5'
-          ? 'Версия 5.0 · Визуальные карточки носителей, тёмная тема, умная сортировка, копии iPhone и видео до 64 ГБ'
+        version === 'v8'
+          ? 'Версия 8.0 · Единый дизайн coren33.com (◐ тёмная/светлая), умная сортировка, копии iPhone и видео до 64 ГБ'
           : version === 'v4'
           ? 'Версия 4.0 · Тёмная тема, умная сортировка медиа, кэш мессенджеров, копии iPhone и видео до 64 ГБ'
           : version === 'v3'
@@ -136,8 +136,8 @@ export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec 
     id: 'linux',
     name: 'Linux',
     subtitle:
-      version === 'v5'
-        ? 'Версия 5.0 · Новый 2-экранный дизайн, умная сортировка, NTFS MFT и глубокий поиск до 64 ГБ'
+      version === 'v8'
+        ? 'Версия 8.0 · Монохромный терминальный дизайн coren33.com, умная сортировка, NTFS MFT и глубокий поиск до 64 ГБ'
         : version === 'v4'
         ? 'Версия 4.0 · Тёмная тема, умная сортировка (Фото/Скрины/Картинки/Мессенджеры), NTFS MFT и видео до 64 ГБ'
         : version === 'v3'
@@ -147,10 +147,10 @@ export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec 
         : 'Версия 1.0 (архив) · Базовая автономная сборка для Linux',
     arch: 'x86_64 · ARM64',
     deviceFormat: '[USB / SSD / HDD] /dev/sdX, /dev/nvmeXnY и /dev/mmcblkX',
-      quickCommand: `sudo python3 lazarus${suffix}_linux.py`,
-      launcherFile: `start_linux${suffix}.sh`,
-      mainScriptFile: `lazarus${suffix}_linux.py`,
-      builderFile: `build_bin_linux${suffix}.sh`,
+    quickCommand: `sudo python3 lazarus${suffix}_linux.py`,
+    launcherFile: `start_linux${suffix}.sh`,
+    mainScriptFile: `lazarus${suffix}_linux.py`,
+    builderFile: `build_bin_linux${suffix}.sh`,
     requirements: [
       'Ubuntu, Debian, Fedora, Arch и другие (интернет не нужен)',
       'Python 3 + python3-tk (sudo apt install python3-tk)',
@@ -158,7 +158,7 @@ export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec 
     ],
     steps: [
       'Распакуйте архив и подключите флешку, HDD/SSD или карту памяти.',
-      `Запустите ./start_linux${suffix}.sh (или откройте ярлык VerniFile${suffix}.desktop).`,
+      `Запустите ./start_linux${suffix}.sh (или откройте ярлык Lazarus_${version}.desktop).`,
       'Выберите накопитель в списке и укажите папку на другом разделе.',
     ],
     safetyNote:
@@ -167,7 +167,7 @@ export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec 
 }
 
 export function getMainScriptSource(version: PackageVersion): string {
-  if (version === 'v5') return vernifileV5Source;
+  if (version === 'v8') return vernifileV8Source;
   if (version === 'v4') return vernifileV4Source;
   if (version === 'v3') return vernifileV3Source;
   if (version === 'v2') return vernifileV2Source;
@@ -176,7 +176,7 @@ export function getMainScriptSource(version: PackageVersion): string {
 
 export function buildOsPackageZip(
   os: TargetOS,
-  version: PackageVersion = 'v5'
+  version: PackageVersion = 'v8'
 ): { blob: Blob; filename: string } {
   const encoder = new TextEncoder();
   const spec = getOsSpec(os, version);
@@ -214,7 +214,7 @@ python -m PyInstaller --noconfirm --onefile --windowed --collect-all comtypes --
 echo Готово! Файл находится в папке dist\\Lazarus_${vTag}_Windows.exe
 pause
 `;
-    const readme = `Лазарь ${vTag} для Windows — Оффлайн-восстановление файлов\r\n========================================================\r\n\r\n1. Работает полностью без интернета.\r\n2. Нажмите правой кнопкой по ${spec.launcherFile} -> Запуск от имени администратора.\r\n3. Выберите телефон, флешку или HDD/SSD и папку для сохранения на другом диске.\r\n4. Умная сортировка раскладывает Фото с камеры, Скриншоты, Картинки, Мессенджеры (Telegram/WhatsApp/VK), Записи экрана и Видео в отдельные папки.\r\n`;
+    const readme = `Лазарь ${vTag} для Windows — Оффлайн-восстановление файлов\r\n========================================================\r\n\r\n1. Работает полностью без интернета.\r\n2. Нажмите правой кнопкой по ${spec.launcherFile} -> Запуск от имени администратора.\r\n3. Выберите телефон, флешку или HDD/SSD и папку для сохранения на другом диске.\r\n4. Авторотация USB-сеанса каждые 80 файлов / 5 минут предотвращает подвисание Huawei/Android.\r\n`;
 
     const blob = buildZipBlob([
       { name: spec.mainScriptFile, data: encoder.encode(pythonCode) },
