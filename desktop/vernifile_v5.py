@@ -408,21 +408,11 @@ _WPD_LOAD_ERROR = ""
 _WPD_LAST_ERROR = ""
 
 
-def _wpd_com_init(prefer_mta: bool = True) -> bool:
+def _wpd_com_init() -> bool:
     if not sys.platform.startswith("win"):
         return False
     try:
-        if prefer_mta and not hasattr(sys, "coinit_flags"):
-            # Microsoft WPD (PortableDeviceApi.dll) is designed for MTA (COINIT_MULTITHREADED = 0);
-            # STA threads without a Windows message pump can deadlock inside IStream::RemoteRead.
-            sys.coinit_flags = 0
         import comtypes
-        if prefer_mta and hasattr(comtypes, "CoInitializeEx"):
-            try:
-                comtypes.CoInitializeEx(0)  # COINIT_MULTITHREADED
-                return True
-            except OSError:
-                pass
         comtypes.CoInitialize()
         return True
     except Exception:
@@ -6601,12 +6591,9 @@ if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
 def _run_cli_wpd_worker(cfg_file: str) -> int:
     """
     Isolated, hard-killable native Windows WPD (PortableDeviceApi) child worker.
-    Runs in a clean MTA COM apartment (zero Tkinter interference), streams JSON-line
-    events to eventsFile, and releases all WPD/USB handles cleanly on exit or kill.
+    Runs in a clean zero-Tkinter process, streams JSON-line events to eventsFile,
+    and releases all WPD/USB handles cleanly on exit or kill.
     """
-    if sys.platform.startswith("win") and not hasattr(sys, "coinit_flags"):
-        sys.coinit_flags = 0  # COINIT_MULTITHREADED
-
     try:
         with open(cfg_file, "r", encoding="utf-8-sig") as cf:
             cfg = json.load(cf)
@@ -6735,7 +6722,7 @@ def _run_cli_wpd_worker(cfg_file: str) -> int:
     co_init = False
     dev = None
     try:
-        co_init = _wpd_com_init(prefer_mta=True)
+        co_init = _wpd_com_init()
         devs = win_access.get_portable_devices() or []
         if not devs:
             emit({"t": "WPD_NOT_FOUND", "err": "get_portable_devices returned empty"})
@@ -7068,15 +7055,13 @@ def _run_cli_wpd_worker(cfg_file: str) -> int:
 
 def _run_cli_wpd_self_check(out_file: str = "") -> int:
     """Headless self-check used during Windows CI build to verify bundled WPD inside the frozen .exe."""
-    if sys.platform.startswith("win") and not hasattr(sys, "coinit_flags"):
-        sys.coinit_flags = 0  # COINIT_MULTITHREADED
     mod = _load_win_wpd_module()
     lines = []
     ok = False
     if mod is None:
         lines.append(f"WPD_FAIL: {_WPD_LOAD_ERROR or 'module is None'}")
     else:
-        co = _wpd_com_init(prefer_mta=True)
+        co = _wpd_com_init()
         try:
             devs = mod.get_portable_devices()
             n_devs = len(devs) if devs is not None else 0
@@ -7094,8 +7079,7 @@ def _run_cli_wpd_self_check(out_file: str = "") -> int:
             )
             lines.append(
                 f"WPD_OK: devices={n_devs} has_PortableDevice={pd_cls is not None} "
-                f"has_PortableDeviceContent={pdc_cls is not None} has_download={has_dl} "
-                f"coinit_flags={getattr(sys, 'coinit_flags', None)}"
+                f"has_PortableDeviceContent={pdc_cls is not None} has_download={has_dl}"
             )
             ok = True
         except Exception as exc:
