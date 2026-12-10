@@ -248,7 +248,7 @@ export default function App() {
   const handleLoadUserFile = async (file: File) => {
     if (file.size > 256 * 1024 * 1024) {
       setScanError(
-        'Файл больше 256 МБ. Для дисков ПК, флешек и телефонов скачайте оффлайн-версию ВерниФайл v5.0.'
+        'Файл больше 256 МБ. Для дисков ПК, флешек и телефонов скачайте оффлайн-версию Лазарь v5.0.'
       );
       setActiveTab('recovery');
       return;
@@ -445,7 +445,7 @@ export default function App() {
         data: f.data,
       }))
     );
-    triggerBlobDownload(zipBlob, 'VerniFile_v5_Recovered.zip');
+    triggerBlobDownload(zipBlob, 'Lazarus_v5_Recovered.zip');
   };
 
   const handleDrop = (e: React.DragEvent) => {
@@ -491,7 +491,7 @@ export default function App() {
             }}
             className="text-lg font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0"
           >
-            ВерниФайл
+            Лазарь
           </a>
 
           <nav
@@ -783,7 +783,7 @@ export default function App() {
                   onClick={() => setActiveTab('desktop')}
                   className="mt-2 text-xs font-semibold text-blue-400 hover:text-blue-300 transition-colors"
                 >
-                  Скачать ВерниФайл v5.0 →
+                  Скачать Лазарь v5.0 →
                 </button>
               </div>
             </aside>
@@ -867,7 +867,7 @@ export default function App() {
                   </div>
 
                   <h1 className="text-2xl sm:text-3xl font-bold text-slate-100 tracking-tight text-balance max-w-xl mx-auto">
-                    ВерниФайл 5.0 — восстановление фото и файлов
+                    Лазарь 5.0 — восстановление фото и файлов
                   </h1>
                   <p className="text-sm sm:text-base text-slate-400 mt-3 max-w-xl mx-auto leading-relaxed">
                     Полностью оффлайн. Возвращает удалённые фото, видео, документы и кэш мессенджеров с компьютера, флешек и телефона — и сам раскладывает всё по чистым папкам.
@@ -879,7 +879,7 @@ export default function App() {
                       onClick={() => setActiveTab('desktop')}
                       className="px-6 py-3 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-500"
                     >
-                      Скачать ВерниФайл v5.0 для ПК
+                      Скачать Лазарь v5.0 для ПК
                     </button>
                     <button
                       type="button"
@@ -1161,7 +1161,7 @@ export default function App() {
       {/* Quiet Footer */}
       <footer className="border-t border-slate-800 bg-[#111827] mt-10">
         <div className="max-w-[1440px] mx-auto px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-400">
-          <span>ВерниФайл v5.0 · Полностью оффлайн · Внешние сетевые запросы заблокированы</span>
+          <span>Лазарь v5.0 · Полностью оффлайн · Внешние сетевые запросы заблокированы</span>
           <div className="flex items-center gap-4">
             <button
               type="button"

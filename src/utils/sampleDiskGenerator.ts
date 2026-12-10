@@ -199,7 +199,7 @@ export async function generateSampleDiskImage(): Promise<{
 
   const mp4Bytes = buildSampleMp4Container();
 
-  const pdfBytes = buildMinimalValidPdf('VerniFile v2 Recovery Report', [
+  const pdfBytes = buildMinimalValidPdf('Lazarus Recovery Report', [
     'Document recovered and verified strictly offline.',
     'All files are sorted automatically into dated folders.',
     'Broken fragments were automatically filtered out.',

@@ -78,9 +78,9 @@ export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec 
           : 'Версия 1.0 (архив) · Базовая автономная сборка для Windows 10/11',
       arch: 'x86_64 · ARM64',
       deviceFormat: '[Телефон MTP / USB / SSD / HDD] \\\\.\\D:, \\\\.\\PhysicalDriveN и WPD',
-      quickCommand: `python vernifile${suffix}_windows.py`,
+      quickCommand: `python lazarus${suffix}_windows.py`,
       launcherFile: `Запуск_Windows${suffix}.bat`,
-      mainScriptFile: `vernifile${suffix}_windows.py`,
+      mainScriptFile: `lazarus${suffix}_windows.py`,
       builderFile: `Собрать_EXE${suffix}.bat`,
       requirements: [
         'Windows 10 или Windows 11 (интернет не нужен)',
@@ -113,9 +113,9 @@ export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec 
           : 'Версия 1.0 (архив) · Базовая автономная сборка для macOS 12+',
       arch: 'ARM64 (M1–M4) · Intel x64',
       deviceFormat: '[USB / SSD / Телефон] /dev/rdiskN, /Volumes/* и копии iPhone',
-      quickCommand: `sudo python3 vernifile${suffix}_macos.py`,
+      quickCommand: `sudo python3 lazarus${suffix}_macos.py`,
       launcherFile: `Запуск_macOS${suffix}.command`,
-      mainScriptFile: `vernifile${suffix}_macos.py`,
+      mainScriptFile: `lazarus${suffix}_macos.py`,
       builderFile: `build_app_macos${suffix}.sh`,
       requirements: [
         'macOS 12 Monterey и выше (интернет не нужен)',
@@ -147,10 +147,10 @@ export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec 
         : 'Версия 1.0 (архив) · Базовая автономная сборка для Linux',
     arch: 'x86_64 · ARM64',
     deviceFormat: '[USB / SSD / HDD] /dev/sdX, /dev/nvmeXnY и /dev/mmcblkX',
-    quickCommand: `sudo python3 vernifile${suffix}_linux.py`,
-    launcherFile: `start_linux${suffix}.sh`,
-    mainScriptFile: `vernifile${suffix}_linux.py`,
-    builderFile: `build_bin_linux${suffix}.sh`,
+      quickCommand: `sudo python3 lazarus${suffix}_linux.py`,
+      launcherFile: `start_linux${suffix}.sh`,
+      mainScriptFile: `lazarus${suffix}_linux.py`,
+      builderFile: `build_bin_linux${suffix}.sh`,
     requirements: [
       'Ubuntu, Debian, Fedora, Arch и другие (интернет не нужен)',
       'Python 3 + python3-tk (sudo apt install python3-tk)',
@@ -186,7 +186,7 @@ export function buildOsPackageZip(
   if (os === 'windows') {
     const bat = `@echo off
 chcp 65001 >nul
-title ВерниФайл ${vTag} для Windows (Оффлайн)
+title Лазарь ${vTag} для Windows (Оффлайн)
 pythonw --version >nul 2>&1
 if %errorlevel% equ 0 (
     start "" pythonw "%~dp0${spec.mainScriptFile}"
@@ -202,18 +202,19 @@ python "%~dp0${spec.mainScriptFile}"
 `;
     const buildExe = `@echo off
 chcp 65001 >nul
-title Сборка автономного EXE ВерниФайл ${vTag}
+title Сборка автономного EXE Лазарь ${vTag}
 python -m pip show pyinstaller >nul 2>&1
 if %errorlevel% neq 0 (
     echo Установите PyInstaller: pip install pyinstaller
     pause
     exit /b 1
 )
-python -m PyInstaller --noconfirm --onefile --windowed --hidden-import mtp --hidden-import mtp.win_access --collect-all comtypes --name "VerniFile_${vTag}_Windows" "%~dp0${spec.mainScriptFile}"
-echo Готово! Файл находится в папке dist\\VerniFile_${vTag}_Windows.exe
+python -c "import comtypes, comtypes.client; comtypes.CoInitialize(); comtypes.client.GetModule('PortableDeviceApi.dll'); comtypes.client.GetModule('PortableDeviceTypes.dll')" >nul 2>&1
+python -m PyInstaller --noconfirm --onefile --windowed --collect-all comtypes --collect-submodules comtypes.gen --hidden-import comtypes.stream --hidden-import comtypes.gen --hidden-import comtypes.gen.PortableDeviceApiLib --hidden-import comtypes.gen.PortableDeviceTypesLib --hidden-import mtp --hidden-import mtp.win_access --name "Lazarus_${vTag}_Windows" "%~dp0${spec.mainScriptFile}"
+echo Готово! Файл находится в папке dist\\Lazarus_${vTag}_Windows.exe
 pause
 `;
-    const readme = `ВерниФайл ${vTag} для Windows — Оффлайн-восстановление файлов\r\n========================================================\r\n\r\n1. Работает полностью без интернета.\r\n2. Нажмите правой кнопкой по ${spec.launcherFile} -> Запуск от имени администратора.\r\n3. Выберите телефон, флешку или HDD/SSD и папку для сохранения на другом диске.\r\n4. Умная сортировка v4.0 раскладывает Фото с камеры, Скриншоты, Картинки, Мессенджеры (Telegram/WhatsApp/VK), Записи экрана и Видео в отдельные папки.\r\n`;
+    const readme = `Лазарь ${vTag} для Windows — Оффлайн-восстановление файлов\r\n========================================================\r\n\r\n1. Работает полностью без интернета.\r\n2. Нажмите правой кнопкой по ${spec.launcherFile} -> Запуск от имени администратора.\r\n3. Выберите телефон, флешку или HDD/SSD и папку для сохранения на другом диске.\r\n4. Умная сортировка раскладывает Фото с камеры, Скриншоты, Картинки, Мессенджеры (Telegram/WhatsApp/VK), Записи экрана и Видео в отдельные папки.\r\n`;
 
     const blob = buildZipBlob([
       { name: spec.mainScriptFile, data: encoder.encode(pythonCode) },
@@ -221,7 +222,7 @@ pause
       { name: spec.builderFile, data: encoder.encode(buildExe) },
       { name: `README_Windows_${vTag}.txt`, data: encoder.encode(readme) },
     ]);
-    return { blob, filename: `VerniFile_${vTag}_Windows_Offline.zip` };
+    return { blob, filename: `Lazarus_${vTag}_Windows_Offline.zip` };
   }
 
   if (os === 'macos') {
@@ -237,10 +238,10 @@ sudo python3 "./${spec.mainScriptFile}"
     const buildMac = `#!/bin/bash
 set -e
 cd "$(dirname "$0")"
-python3 -m PyInstaller --noconfirm --onefile --windowed --name "VerniFile_${vTag}_macOS" "./${spec.mainScriptFile}"
-echo "Готово: dist/VerniFile_${vTag}_macOS.app"
+python3 -m PyInstaller --noconfirm --onefile --windowed --name "Lazarus_${vTag}_macOS" "./${spec.mainScriptFile}"
+echo "Готово: dist/Lazarus_${vTag}_macOS.app"
 `;
-    const readme = `ВерниФайл ${vTag} для macOS — Оффлайн-восстановление файлов\n======================================================\n\n1. Сеть полностью отключена.\n2. Подключите флешку, SSD/HDD или телефон и откройте ${spec.launcherFile}.\n3. Выберите носитель и папку сохранения на Mac.\n`;
+    const readme = `Лазарь ${vTag} для macOS — Оффлайн-восстановление файлов\n======================================================\n\n1. Сеть полностью отключена.\n2. Подключите флешку, SSD/HDD или телефон и откройте ${spec.launcherFile}.\n3. Выберите носитель и папку сохранения на Mac.\n`;
 
     const blob = buildZipBlob([
       { name: spec.mainScriptFile, data: encoder.encode(pythonCode), executable: true },
@@ -248,7 +249,7 @@ echo "Готово: dist/VerniFile_${vTag}_macOS.app"
       { name: spec.builderFile, data: encoder.encode(buildMac), executable: true },
       { name: `README_macOS_${vTag}.txt`, data: encoder.encode(readme) },
     ]);
-    return { blob, filename: `VerniFile_${vTag}_macOS_Offline.zip` };
+    return { blob, filename: `Lazarus_${vTag}_macOS_Offline.zip` };
   }
 
   const shScript = `#!/usr/bin/env bash
@@ -270,26 +271,26 @@ exec python3 "$(pwd)/${spec.mainScriptFile}"
   const buildLinux = `#!/usr/bin/env bash
 set -e
 cd "$(dirname "$0")"
-python3 -m PyInstaller --noconfirm --onefile --windowed --name "VerniFile_${vTag}_Linux" "./${spec.mainScriptFile}"
-echo "Готово: dist/VerniFile_${vTag}_Linux"
+python3 -m PyInstaller --noconfirm --onefile --windowed --name "Lazarus_${vTag}_Linux" "./${spec.mainScriptFile}"
+echo "Готово: dist/Lazarus_${vTag}_Linux"
 `;
   const desktopFile = `[Desktop Entry]
 Type=Application
-Name=ВерниФайл ${vTag} (Оффлайн)
+Name=Лазарь ${vTag} (Оффлайн)
 Comment=Восстановление удалённых фото, видео и файлов без интернета
 Exec=bash -c 'cd "$(dirname "%k")" && ./${spec.launcherFile}'
 Icon=drive-harddisk
 Terminal=false
 Categories=System;Utility;
 `;
-  const readme = `ВерниФайл ${vTag} для Linux — Оффлайн-восстановление файлов\n======================================================\n\n1. Сеть полностью отключена.\n2. Подключите флешку или диск и запустите ./${spec.launcherFile} (требуется python3-tk).\n3. Файлы автоматически сортируются по умным папкам Фото с камеры, Скриншоты, Картинки, Мессенджеры, Видео и Документы.\n`;
+  const readme = `Лазарь ${vTag} для Linux — Оффлайн-восстановление файлов\n======================================================\n\n1. Сеть полностью отключена.\n2. Подключите флешку или диск и запустите ./${spec.launcherFile} (требуется python3-tk).\n3. Файлы автоматически сортируются по умным папкам Фото с камеры, Скриншоты, Картинки, Мессенджеры, Видео и Документы.\n`;
 
   const blob = buildZipBlob([
     { name: spec.mainScriptFile, data: encoder.encode(pythonCode), executable: true },
     { name: spec.launcherFile, data: encoder.encode(shScript), executable: true },
     { name: spec.builderFile, data: encoder.encode(buildLinux), executable: true },
-    { name: `VerniFile_${vTag}.desktop`, data: encoder.encode(desktopFile), executable: true },
+    { name: `Lazarus_${vTag}.desktop`, data: encoder.encode(desktopFile), executable: true },
     { name: `README_Linux_${vTag}.txt`, data: encoder.encode(readme) },
   ]);
-  return { blob, filename: `VerniFile_${vTag}_Linux_Offline.zip` };
+  return { blob, filename: `Lazarus_${vTag}_Linux_Offline.zip` };
 }

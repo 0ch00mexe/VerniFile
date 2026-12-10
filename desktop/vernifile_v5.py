@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ВерниФайл v5.0 (VerniFile v5) — Тёмная тема + Умная сортировка + Кэш мессенджеров — Универсальная оффлайн-утилита восстановления
+Лазарь v5.0 (Lazarus v5) — Тёмная тема + Умная сортировка + Кэш мессенджеров — Универсальная оффлайн-утилита восстановления
 удалённых фото, видео (до 64 ГБ), документов и архивов с любых носителей:
 USB-флешки, карты памяти, внешние и внутренние HDD/SSD, телефоны Android и резервные копии iPhone.
 
@@ -38,6 +38,7 @@ import sqlite3
 import datetime
 import queue
 import tempfile
+import importlib
 import threading
 import subprocess
 import tkinter as tk
@@ -68,7 +69,13 @@ MAX_AUDIO_SIZE = 200 * 1024 * 1024         # 200 MB
 MAX_VIDEO_SIZE = 64 * 1024 * 1024 * 1024   # 64 GB per video!
 MIN_FREE_SPACE_BYTES = 256 * 1024 * 1024   # Pause safely if destination has < 256 MB free
 CHECKPOINT_INTERVAL_BYTES = 64 * 1024 * 1024
-CHECKPOINT_FILENAME = ".vernifile_v5_checkpoint.json"
+CHECKPOINT_FILENAME = ".lazarus_v5_checkpoint.json"
+LEGACY_CHECKPOINT_FILENAMES = (
+    ".lazarus_v5_checkpoint.json",
+    ".vernifile_v5_checkpoint.json",
+    ".vernifile_v4_checkpoint.json",
+    ".vernifile_v3_checkpoint.json",
+)
 
 VALID_ISOBMFF_BOXES = {
     b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"meta",
@@ -396,14 +403,43 @@ def _win_com_uninit(should_uninit: bool):
 _WPD_LOAD_LOCK = threading.Lock()
 _WPD_MOD_CACHED = False
 _WPD_MOD_OBJ = None
+_WPD_LOAD_ERROR = ""
+_WPD_LAST_ERROR = ""
+
+
+def _wpd_com_init() -> bool:
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import comtypes
+        comtypes.CoInitialize()
+        return True
+    except Exception:
+        return _win_com_init()
+
+
+def _wpd_com_uninit(should_uninit: bool):
+    if not should_uninit:
+        return
+    if threading.current_thread() is threading.main_thread():
+        return
+    try:
+        import comtypes
+        comtypes.CoUninitialize()
+        return
+    except Exception:
+        pass
+    _win_com_uninit(should_uninit)
 
 
 def _load_win_wpd_module():
     """
     Load native Windows Portable Devices (WPD / PortableDeviceApi.dll) backend via mtp + comtypes.
-    Uses a single-flight lock and writable comtypes.gen path so PyInstaller --onefile works cleanly.
+    1) Fast path: import pre-bundled comtypes.gen.PortableDeviceApiLib / PortableDeviceTypesLib
+       and mtp.win_access directly (zero disk writes inside PyInstaller --onefile!).
+    2) Fallback path: generate wrappers into %TEMP%\\vernifile_wpd_gen when running from raw .py source.
     """
-    global _WPD_MOD_CACHED, _WPD_MOD_OBJ
+    global _WPD_MOD_CACHED, _WPD_MOD_OBJ, _WPD_LOAD_ERROR
     if not sys.platform.startswith("win"):
         return None
     if _WPD_MOD_CACHED:
@@ -411,22 +447,70 @@ def _load_win_wpd_module():
     with _WPD_LOAD_LOCK:
         if _WPD_MOD_CACHED:
             return _WPD_MOD_OBJ
+
+        err_msgs = []
+
+        # Path 1: Pre-bundled comtypes.gen modules frozen into the .exe (fastest & cleanest)
         try:
-            gen_dir = os.path.join(tempfile.gettempdir(), "vernifile_wpd_gen")
+            import comtypes  # noqa: F401
+            import comtypes.client  # noqa: F401
+            try:
+                import comtypes.gen.PortableDeviceApiLib  # noqa: F401
+                import comtypes.gen.PortableDeviceTypesLib  # noqa: F401
+            except Exception:
+                pass
+            from mtp import win_access
+            if callable(getattr(win_access, "get_portable_devices", None)):
+                _WPD_MOD_OBJ = win_access
+                _WPD_LOAD_ERROR = ""
+                _WPD_MOD_CACHED = True
+                return _WPD_MOD_OBJ
+            err_msgs.append("mtp.win_access missing get_portable_devices")
+        except Exception as exc1:
+            err_msgs.append(f"prebundled: {type(exc1).__name__}: {exc1}")
+
+        # Path 2: Runtime generation into a writable %TEMP% directory (for running from raw .py source)
+        try:
+            gen_dir = os.path.join(tempfile.gettempdir(), "lazarus_wpd_gen")
             os.makedirs(gen_dir, exist_ok=True)
             import comtypes
             import comtypes.client
             comtypes.client.gen_dir = gen_dir
             try:
                 import comtypes.gen
-                if gen_dir not in comtypes.gen.__path__:
+                if hasattr(comtypes.gen, "__path__") and gen_dir not in comtypes.gen.__path__:
                     comtypes.gen.__path__.insert(0, gen_dir)
+                spec = getattr(comtypes.gen, "__spec__", None)
+                if spec is not None and getattr(spec, "submodule_search_locations", None) is not None:
+                    if gen_dir not in spec.submodule_search_locations:
+                        spec.submodule_search_locations.insert(0, gen_dir)
             except Exception:
                 pass
+            if gen_dir not in sys.path:
+                sys.path.insert(0, gen_dir)
+            importlib.invalidate_caches()
+            co = _wpd_com_init()
+            try:
+                comtypes.client.GetModule("PortableDeviceApi.dll")
+                comtypes.client.GetModule("PortableDeviceTypes.dll")
+            finally:
+                _wpd_com_uninit(co)
+            importlib.invalidate_caches()
+            if "mtp.win_access" in sys.modules:
+                del sys.modules["mtp.win_access"]
             from mtp import win_access
-            _WPD_MOD_OBJ = win_access
-        except Exception:
+            if callable(getattr(win_access, "get_portable_devices", None)):
+                _WPD_MOD_OBJ = win_access
+                _WPD_LOAD_ERROR = ""
+            else:
+                _WPD_MOD_OBJ = None
+                err_msgs.append("runtime: mtp.win_access missing get_portable_devices")
+        except Exception as exc2:
             _WPD_MOD_OBJ = None
+            err_msgs.append(f"runtime: {type(exc2).__name__}: {exc2}")
+
+        if _WPD_MOD_OBJ is None:
+            _WPD_LOAD_ERROR = " | ".join(err_msgs)
         _WPD_MOD_CACHED = True
         return _WPD_MOD_OBJ
 
@@ -689,7 +773,7 @@ def _top_folder_to_metric_bucket(rel_top: str) -> str:
     return mapping.get(rel_top, "")
 
 
-def _scan_existing_recovered(out_dir: str, stop_evt: threading.Event = None):
+def _scan_existing_recovered(out_dir: str, stop_evt: threading.Event = None, rows_out: list = None):
     """
     Fast O(N) pre-index using os.scandir() (no disk payload reads!) so even 30,000+
     already recovered files are indexed in <0.3 seconds without freezing startup.
@@ -702,7 +786,7 @@ def _scan_existing_recovered(out_dir: str, stop_evt: threading.Event = None):
     if not out_dir or not os.path.isdir(out_dir):
         return name_sizes, fps, counts, total_count, total_bytes
 
-    def _walk_fast(cur_dir: str, rel_top: str):
+    def _walk_fast(cur_dir: str, rel_top: str, rel_folder: str):
         nonlocal total_count, total_bytes
         if stop_evt is not None and stop_evt.is_set():
             return
@@ -713,12 +797,13 @@ def _scan_existing_recovered(out_dir: str, stop_evt: threading.Event = None):
                         return
                     fn = entry.name
                     if entry.is_dir(follow_symlinks=False):
-                        if fn.startswith("_vernifile_mtp_") or fn.startswith("."):
+                        if fn.startswith("_lazarus_mtp_") or fn.startswith("_vernifile_mtp_") or fn.startswith("."):
                             continue
                         next_top = rel_top or fn
-                        _walk_fast(entry.path, next_top)
+                        next_rel = f"{rel_folder}/{fn}" if rel_folder else fn
+                        _walk_fast(entry.path, next_top, next_rel)
                     elif entry.is_file(follow_symlinks=False):
-                        if fn in (CHECKPOINT_FILENAME, ".vernifile_v3_checkpoint.json", "Отчёт_восстановления.txt") or fn.startswith("."):
+                        if fn in LEGACY_CHECKPOINT_FILENAMES or fn == "Отчёт_восстановления.txt" or fn.startswith("."):
                             continue
                         try:
                             sz = entry.stat(follow_symlinks=False).st_size
@@ -737,18 +822,21 @@ def _scan_existing_recovered(out_dir: str, stop_evt: threading.Event = None):
                         bucket = _top_folder_to_metric_bucket(rel_top)
                         if bucket and bucket in counts:
                             counts[bucket] += 1
+                        if rows_out is not None and len(rows_out) < 2000:
+                            rows_out.append((entry.path, rel_folder or rel_top or "Файлы", fn, format_size(sz), bucket))
         except OSError:
             pass
 
-    _walk_fast(out_dir, "")
+    _walk_fast(out_dir, "", "")
     return name_sizes, fps, counts, total_count, total_bytes
 
 
 def _dismiss_win_mtp_error_popups(stop_evt: threading.Event):
     """
-    Silently closes Windows Explorer's modal MTP copy-error dialog
-    ('Ошибка при копировании файла или папки' / 'Error Copying File or Folder')
-    if Shell.Application CopyHere triggers one on a locked system/cache file.
+    Safety net when Windows Explorer Shell.Application fallback is used:
+    1) Silently closes modal MTP copy-error dialogs ('Ошибка при копировании...').
+    2) Silently hides Windows Explorer's 'Копирование...' / 'Copying...' progress window
+       that belongs to VerniFile (_vernifile_mtp_) WITHOUT cancelling the copy!
     """
     if not sys.platform.startswith("win"):
         return
@@ -760,17 +848,85 @@ def _dismiss_win_mtp_error_popups(stop_evt: threading.Event):
         user32.FindWindowW.restype = wintypes.HWND
         user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         user32.PostMessageW.restype = wintypes.BOOL
-        titles = (
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+        user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+        user32.EnumChildWindows.restype = wintypes.BOOL
+
+        error_titles = (
             "Ошибка при копировании файла или папки",
             "Error Copying File or Folder",
             "Ошибка копирования файла или папки",
             "Прерванное действие",
             "Interrupted Action",
         )
+        progress_prefixes = (
+            "копирование",
+            "copying",
+            "вычисление",
+            "calculating",
+        )
         WM_CLOSE = 0x0010
         WM_COMMAND = 0x0111
+        SW_HIDE = 0
+
+        title_buf = ctypes.create_unicode_buffer(256)
+        cls_buf = ctypes.create_unicode_buffer(128)
+        child_buf = ctypes.create_unicode_buffer(512)
+
+        def _has_app_marker(parent_hwnd) -> bool:
+            found = [False]
+
+            def _child_cb(ch_hwnd, _lp):
+                try:
+                    n = user32.GetWindowTextW(ch_hwnd, child_buf, 512)
+                    if n > 0:
+                        low_txt = child_buf.value.lower()
+                        if "_lazarus_mtp_" in low_txt or "_vernifile_mtp_" in low_txt:
+                            found[0] = True
+                            return False
+                except Exception:
+                    pass
+                return True
+
+            try:
+                user32.EnumChildWindows(parent_hwnd, WNDENUMPROC(_child_cb), 0)
+            except Exception:
+                pass
+            return found[0]
+
+        def _enum_cb(hwnd, _lp):
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                cn = user32.GetClassNameW(hwnd, cls_buf, 128)
+                cls = cls_buf.value if cn > 0 else ""
+                if cls not in ("#32770", "OperationStatusWindow"):
+                    return True
+                tn = user32.GetWindowTextW(hwnd, title_buf, 256)
+                t_low = (title_buf.value if tn > 0 else "").strip().lower()
+                if not t_low:
+                    return True
+                if any(t_low.startswith(p) for p in progress_prefixes):
+                    if cls == "#32770" or _has_app_marker(hwnd):
+                        user32.ShowWindow(hwnd, SW_HIDE)
+            except Exception:
+                pass
+            return True
+
+        enum_proc = WNDENUMPROC(_enum_cb)
         while not stop_evt.is_set():
-            for title in titles:
+            for title in error_titles:
                 try:
                     hwnd = user32.FindWindowW("#32770", title)
                     if hwnd:
@@ -779,7 +935,11 @@ def _dismiss_win_mtp_error_popups(stop_evt: threading.Event):
                         user32.PostMessageW(hwnd, WM_COMMAND, 1, 0)  # IDOK
                 except Exception:
                     pass
-            stop_evt.wait(0.08)
+            try:
+                user32.EnumWindows(enum_proc, 0)
+            except Exception:
+                pass
+            stop_evt.wait(0.025)
     except Exception:
         pass
 
@@ -790,7 +950,7 @@ def _find_wpd_devices_sync():
         return None
     co_init = False
     try:
-        co_init = _win_com_init()
+        co_init = _wpd_com_init()
         wpd_devs = win_access.get_portable_devices()
         devices = []
         for d in wpd_devs or []:
@@ -815,7 +975,7 @@ def _find_wpd_devices_sync():
     except Exception:
         return None
     finally:
-        _win_com_uninit(co_init)
+        _wpd_com_uninit(co_init)
 
 
 def find_windows_mtp_devices(timeout: float = 6.0):
@@ -2576,7 +2736,7 @@ def pick_safe_default_output_dir(src_mount: str = "") -> str:
     Automatically choose a safe destination folder on a DIFFERENT drive from src_mount
     so users never overwrite deleted data on the drive being scanned.
     """
-    home_default = os.path.join(os.path.expanduser("~"), "VerniFile_Recovered")
+    home_default = os.path.join(os.path.expanduser("~"), "Lazarus_Recovered")
     if not sys.platform.startswith("win") or not src_mount:
         return home_default
     src_drive = os.path.splitdrive(os.path.abspath(src_mount))[0].upper()
@@ -2609,7 +2769,7 @@ def pick_safe_default_output_dir(src_mount: str = "") -> str:
     except Exception:
         pass
     if best_drive:
-        return os.path.join(best_drive, "VerniFile_Recovered")
+        return os.path.join(best_drive, "Lazarus_Recovered")
     return home_default
 
 
@@ -2690,7 +2850,7 @@ class VerniFileV5App:
             else "Menlo" if sys.platform == "darwin"
             else "Ubuntu Mono"
         )
-        self.root.title(f"ВерниФайл v{VERSION}")
+        self.root.title(f"Лазарь v{VERSION}")
         self.root.geometry("1020x700")
         self.root.minsize(840, 580)
         self.root.configure(bg=self.BG_CANVAS)
@@ -2972,7 +3132,7 @@ class VerniFileV5App:
         brand = tk.Frame(top_bar, bg=self.BG_CANVAS)
         brand.pack(side=tk.LEFT)
         tk.Label(
-            brand, text="ВерниФайл", bg=self.BG_CANVAS, fg=self.TEXT_PRIMARY, font=(self.ui_font, 18, "bold")
+            brand, text="Лазарь", bg=self.BG_CANVAS, fg=self.TEXT_PRIMARY, font=(self.ui_font, 18, "bold")
         ).pack(side=tk.LEFT)
         tk.Label(
             brand, text=f"v{VERSION}", bg=self.BG_CANVAS, fg=self.ACCENT_TEXT, font=(self.mono_font, 10, "bold")
@@ -3429,7 +3589,7 @@ class VerniFileV5App:
 
     def _go_back_home(self):
         if self.is_scanning:
-            messagebox.showinfo("ВерниФайл", "Сначала нажмите «Стоп», чтобы вернуться к выбору носителя.")
+            messagebox.showinfo("Лазарь", "Сначала нажмите «Стоп», чтобы вернуться к выбору носителя.")
             return
         self._show_home_screen()
         self.refresh_sources_async(initial=False)
@@ -3468,7 +3628,7 @@ class VerniFileV5App:
             ask = messagebox.askyesno(
                 "Нужны права администратора",
                 f"Чтобы выполнить глубокий поиск удалённых файлов на «{dev_label}», Windows требует запуск от имени администратора.\n\n"
-                f"Перезапустить ВерниФайл с правами администратора прямо сейчас?",
+                f"Перезапустить Лазарь с правами администратора прямо сейчас?",
             )
             if ask and relaunch_as_admin():
                 self.root.destroy()
@@ -3656,7 +3816,7 @@ class VerniFileV5App:
             pass
 
     def _load_checkpoint(self, out_dir: str, device: str):
-        for fname in (CHECKPOINT_FILENAME, ".vernifile_v4_checkpoint.json", ".vernifile_v3_checkpoint.json"):
+        for fname in LEGACY_CHECKPOINT_FILENAMES:
             cp = os.path.join(out_dir, fname)
             if not os.path.isfile(cp):
                 continue
@@ -3670,7 +3830,7 @@ class VerniFileV5App:
         return None
 
     def _load_mtp_checkpoint(self, out_dir: str, device: str, mtp_name: str):
-        for fname in (CHECKPOINT_FILENAME, ".vernifile_v4_checkpoint.json", ".vernifile_v3_checkpoint.json"):
+        for fname in LEGACY_CHECKPOINT_FILENAMES:
             cp = os.path.join(out_dir, fname)
             if not os.path.isfile(cp):
                 continue
@@ -3689,7 +3849,7 @@ class VerniFileV5App:
         return None
 
     def _clear_checkpoint(self, out_dir: str):
-        for fname in (CHECKPOINT_FILENAME, ".vernifile_v4_checkpoint.json", ".vernifile_v3_checkpoint.json"):
+        for fname in LEGACY_CHECKPOINT_FILENAMES:
             cp = os.path.join(out_dir, fname)
             if os.path.exists(cp):
                 try:
@@ -3725,11 +3885,11 @@ class VerniFileV5App:
     def start_scan(self):
         src = self.selected_source
         if not src or not src.get("device"):
-            messagebox.showwarning("ВерниФайл", "Выберите носитель.")
+            messagebox.showwarning("Лазарь", "Выберите носитель.")
             return
         out_dir = self.out_var.get().strip()
         if not out_dir:
-            messagebox.showwarning("ВерниФайл", "Укажите папку для сохранения.")
+            messagebox.showwarning("Лазарь", "Укажите папку для сохранения.")
             return
 
         abs_out = os.path.abspath(out_dir)
@@ -3753,12 +3913,12 @@ class VerniFileV5App:
         if self.opt_audio.get():
             want_cats.add("Аудио")
         if not want_cats:
-            messagebox.showwarning("ВерниФайл", "Отметьте хотя бы один тип файлов в фильтрах.")
+            messagebox.showwarning("Лазарь", "Отметьте хотя бы один тип файлов в фильтрах.")
             return
 
         phone_zones = self._get_phone_zones()
         if src["kind"] in ("win_mtp", "phone") and not any(phone_zones.values()):
-            messagebox.showwarning("ВерниФайл", "Отметьте хотя бы один раздел телефона в фильтрах.")
+            messagebox.showwarning("Лазарь", "Отметьте хотя бы один раздел телефона в фильтрах.")
             return
 
         os.makedirs(abs_out, exist_ok=True)
@@ -4052,8 +4212,7 @@ class VerniFileV5App:
                                 self._clear_checkpoint(out_dir)
                                 break
                             f.seek(cur_offset)
-                            self.root.after(
-                                0,
+                            self._ui_post(
                                 self.status_var.set,
                                 f"Пропуск битого сектора ({format_size(cur_offset)}) · Найдено: {self.found_count}",
                             )
@@ -4295,7 +4454,7 @@ class VerniFileV5App:
                 self._ui_post(
                     messagebox.showerror,
                     "Нужны права администратора",
-                    "Чтобы напрямую читать флешку или диск, запустите ВерниФайл от имени администратора.",
+                    "Чтобы напрямую читать флешку или диск, запустите Лазарь от имени администратора.",
                 )
                 break
             except OSError:
@@ -4622,13 +4781,15 @@ class VerniFileV5App:
                     break
             return []
 
+        global _WPD_LAST_ERROR
         try:
-            co_init = _win_com_init()
+            co_init = _wpd_com_init()
             _touch("")
-            self._ui_post(self.status_var.set, f"Прямое WPD-подключение к телефону {mtp_name}...")
+            self._ui_post(self.status_var.set, f"Телефон ({mtp_name}): прямое подключение WPD (без окон Windows)...")
 
             devs = win_access.get_portable_devices() or []
             if not devs:
+                _WPD_LAST_ERROR = "WPD: get_portable_devices() вернул пустой список"
                 return False, 0, False
 
             preferred = []
@@ -4665,7 +4826,9 @@ class VerniFileV5App:
                         pass
 
             if not top_children:
+                _WPD_LAST_ERROR = f"WPD: найдено устройств {len(devs)}, но память телефона закрыта/пуста"
                 return False, 0, False
+            _WPD_LAST_ERROR = ""
 
             def is_wpd_dir(item, depth: int) -> bool:
                 if depth == 0:
@@ -4709,13 +4872,14 @@ class VerniFileV5App:
                     children = _extract_wpd_children(node, raise_on_err=True)
                 except Exception:
                     consecutive_errors += 1
-                    if consecutive_errors >= 5:
+                    if consecutive_errors >= 12:
                         disconnected = True
                         if watchdog is not None:
                             watchdog["disconnected"] = True
                         if save_cp_cb:
                             save_cp_cb(scanned)
                     return
+                consecutive_errors = 0
                 _touch(rel_path)
                 if not children:
                     if not disconnected and not _should_stop():
@@ -4815,9 +4979,12 @@ class VerniFileV5App:
                                 os.remove(tmp_path)
                             except OSError:
                                 pass
+                        # Mark unreadable/locked file so we never stall or loop on it after reconnect
+                        blocked_set.add(item_key)
+                        blocked_low.add(item_low)
                         consecutive_errors += 1
                         _touch(rel_path)
-                        if consecutive_errors >= 5:
+                        if consecutive_errors >= 25:
                             disconnected = True
                             if watchdog is not None:
                                 watchdog["disconnected"] = True
@@ -4832,8 +4999,10 @@ class VerniFileV5App:
                                 os.remove(tmp_path)
                             except OSError:
                                 pass
+                        blocked_set.add(item_key)
+                        blocked_low.add(item_low)
                         consecutive_errors += 1
-                        if consecutive_errors >= 5:
+                        if consecutive_errors >= 25:
                             disconnected = True
                             if watchdog is not None:
                                 watchdog["disconnected"] = True
@@ -4992,7 +5161,8 @@ class VerniFileV5App:
 
             completed_cleanly = (not _should_stop()) and (not disconnected)
             return True, scanned, completed_cleanly
-        except Exception:
+        except Exception as wpd_exc:
+            _WPD_LAST_ERROR = f"{type(wpd_exc).__name__}: {wpd_exc}"
             return False, scanned, False
         finally:
             if dev is not None and hasattr(dev, "close"):
@@ -5000,7 +5170,7 @@ class VerniFileV5App:
                     dev.close()
                 except Exception:
                     pass
-            _win_com_uninit(co_init)
+            _wpd_com_uninit(co_init)
 
     def _wait_for_win_mtp_reconnect(self, mtp_name: str, max_wait_sec: int = 600) -> bool:
         deadline = time.monotonic() + max_wait_sec
@@ -5045,11 +5215,14 @@ class VerniFileV5App:
         zones = phone_zones or {"messengers": True, "camera": True, "media": True, "other_android": True}
 
         os.makedirs(out_dir, exist_ok=True)
-        stage_root = os.path.join(out_dir, f"_vernifile_mtp_{int(time.time())}")
+        stage_root = os.path.join(out_dir, f"_lazarus_mtp_{int(time.time())}")
         os.makedirs(stage_root, exist_ok=True)
 
         self._ui_post(self.status_var.set, "Проверка уже сохранённых файлов...")
-        existing_ns, existing_fps, existing_counts, existing_total, existing_bytes = _scan_existing_recovered(out_dir, self.stop_flag)
+        existing_rows = []
+        existing_ns, existing_fps, existing_counts, existing_total, existing_bytes = _scan_existing_recovered(
+            out_dir, self.stop_flag, rows_out=existing_rows
+        )
         seen |= existing_fps
         if existing_total > self.found_count:
             self.found_count = existing_total
@@ -5058,6 +5231,9 @@ class VerniFileV5App:
             for k in self.counts:
                 self.counts[k] = max(self.counts[k], existing_counts.get(k, 0))
             self._ui_post(self._refresh_metrics_label)
+        if existing_rows and not self._recovered_items:
+            for r_path, r_folder, r_fn, r_sz, r_bucket in existing_rows:
+                self._ui_post(self._add_row, r_path, r_folder, r_fn, r_sz, r_bucket)
 
         blocked_items = set(resume_cp.get("blocked_items", [])) if resume_cp else set()
         completed_dirs = set(resume_cp.get("done_dirs", [])) if resume_cp else set()
@@ -5090,7 +5266,7 @@ class VerniFileV5App:
         wpd_reconnects = 0
         wpd_ever_worked = False
         wpd_available = True
-        while wpd_available and not self.stop_flag.is_set() and wpd_stalls < 6 and wpd_reconnects < 15:
+        while wpd_available and not self.stop_flag.is_set() and wpd_stalls < 30 and wpd_reconnects < 30:
             wpd_abort = threading.Event()
             wpd_state = {
                 "last_activity": time.monotonic(),
@@ -5133,7 +5309,8 @@ class VerniFileV5App:
                     wpd_stalled = True
                     wpd_abort.set()
                     stuck = wpd_state.get("current_item") or ""
-                    if stuck:
+                    # Only permanently block specific deep files/subfolders, never root/top folders like DCIM or Android
+                    if stuck and stuck.count("/") >= 2:
                         blocked_items.add(stuck)
                     _save_mtp_cp()
                     wpd_stalls += 1
@@ -5323,9 +5500,10 @@ function Walk-MtpFolder($folder, [string]$relPath, [int]$depth, [bool]$allowCach
     $items = @()
     try { $items = @($folder.Items()) } catch {
         $script:consecFails++
-        if ($script:consecFails -ge 5) { $script:disconnected = $true; Emit-Event "MTP_DISCONNECTED" }
+        if ($script:consecFails -ge 12) { $script:disconnected = $true; Emit-Event "MTP_DISCONNECTED" }
         return
     }
+    $script:consecFails = 0
 
     $filesList = @()
     $dirsList  = @()
@@ -5384,13 +5562,14 @@ function Walk-MtpFolder($folder, [string]$relPath, [int]$depth, [bool]$allowCach
         if (-not $slotNs) { Remove-Item -LiteralPath $slot -Recurse -Force; continue }
         try { $slotNs.CopyHere($it, 1556) } catch {
             Remove-Item -LiteralPath $slot -Recurse -Force
+            Emit-Event ("SKIP_FAIL|" + $relPath + "/" + $name)
             $script:consecFails++
-            if ($script:consecFails -ge 5) { $script:disconnected = $true; Emit-Event "MTP_DISCONNECTED"; return }
+            if ($script:consecFails -ge 20) { $script:disconnected = $true; Emit-Event "MTP_DISCONNECTED"; return }
             continue
         }
 
         $copied = $null; $lastLen = -1; $stableTicks = 0
-        for ($w = 0; $w -lt 240; $w++) {
+        for ($w = 0; $w -lt 360; $w++) {
             if (Test-Path $StopFile) { break }
             $found = @(Get-ChildItem -LiteralPath $slot -File -Force)
             if ($found.Count -gt 0) {
@@ -5402,7 +5581,7 @@ function Walk-MtpFolder($folder, [string]$relPath, [int]$depth, [bool]$allowCach
                     }
                 } else { $stableTicks = 0 }
                 $lastLen = $curLen
-            } elseif ($w -gt 35) { break }
+            } elseif ($w -gt 100) { break }
             Start-Sleep -Milliseconds 150
         }
 
@@ -5411,8 +5590,9 @@ function Walk-MtpFolder($folder, [string]$relPath, [int]$depth, [bool]$allowCach
             Emit-Event ("FILE|" + $copied.FullName + "|" + $relPath + "|" + $name + "|" + $slot)
         } else {
             Remove-Item -LiteralPath $slot -Recurse -Force
+            Emit-Event ("SKIP_FAIL|" + $relPath + "/" + $name)
             $script:consecFails++
-            if ($script:consecFails -ge 5) { $script:disconnected = $true; Emit-Event "MTP_DISCONNECTED"; return }
+            if ($script:consecFails -ge 20) { $script:disconnected = $true; Emit-Event "MTP_DISCONNECTED"; return }
         }
     }
 
@@ -5517,7 +5697,9 @@ if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
         files_processed = 0
         stall_recoveries = 0
         ps_reconnects = 0
-        max_stall_recoveries = 20
+        ps_crash_retries = 0
+        max_stall_recoveries = 80
+        stop_reason = ""
         popup_stop = threading.Event()
         popup_thread = threading.Thread(target=_dismiss_win_mtp_error_popups, args=(popup_stop,), daemon=True)
         popup_thread.start()
@@ -5617,14 +5799,17 @@ if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
                         elif line.startswith("SKIP_DONE|"):
                             completed_files.add(line[10:])
                             files_processed += 1
+                        elif line.startswith("SKIP_FAIL|"):
+                            blocked_items.add(line[10:])
+                            if len(blocked_items) % 5 == 0:
+                                _save_mtp_cp()
                         elif line.startswith("HB|"):
                             hb_parts = line.split("|", 2)
                             if len(hb_parts) >= 3:
                                 last_dir = hb_parts[2]
                         elif line.startswith("DIR|"):
                             last_dir = line[4:]
-                            self.root.after(
-                                0,
+                            self._ui_post(
                                 self._update_progress,
                                 min(95.0, 5.0 + (files_processed % 90)),
                                 f"Телефон ({mtp_name}): {last_dir} · Сохранено: {self.found_count}",
@@ -5633,8 +5818,7 @@ if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
                             t_parts = line.split("|", 2)
                             last_try_key = t_parts[1] if len(t_parts) >= 2 else ""
                             last_try_name = t_parts[2] if len(t_parts) >= 3 else os.path.basename(last_try_key)
-                            self.root.after(
-                                0,
+                            self._ui_post(
                                 self._update_progress,
                                 min(95.0, 5.0 + (files_processed % 90)),
                                 f"Телефон ({mtp_name}): копирую {last_try_name} · Сохранено: {self.found_count}",
@@ -5658,8 +5842,7 @@ if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
                                 if files_processed == 1 or files_processed % 5 == 0:
                                     _save_mtp_cp()
                                 if files_processed == 1 or files_processed % 3 == 0:
-                                    self.root.after(
-                                        0,
+                                    self._ui_post(
                                         self._update_progress,
                                         min(95.0, 5.0 + (files_processed % 90)),
                                         f"Телефон ({mtp_name}): обработано {files_processed} · Сохранено: {self.found_count} ({format_size(self.recovered_bytes)})",
@@ -5691,7 +5874,7 @@ if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
                         if cur_b != last_stage_bytes:
                             last_stage_bytes = cur_b
                             last_activity_ts = time.monotonic()
-                        elif (time.monotonic() - last_activity_ts) >= 25.0:
+                        elif (time.monotonic() - last_activity_ts) >= 75.0:
                             stalled_this_run = True
                             break
                         time.sleep(0.08)
@@ -5707,20 +5890,33 @@ if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
                     proc = None
                 shutil.rmtree(run_stage, ignore_errors=True)
 
-                if disconnected_this_run and not self.stop_flag.is_set() and ps_reconnects < 15:
+                if disconnected_this_run and not self.stop_flag.is_set() and ps_reconnects < 30:
                     _save_mtp_cp()
                     ps_reconnects += 1
                     if self._wait_for_win_mtp_reconnect(mtp_name):
                         continue
+                    stop_reason = "Телефон не вернулся на связь"
+                    break
+
+                if got_empty and self.found_count > 0 and not self.stop_flag.is_set() and ps_reconnects < 30:
+                    # Phone screen likely auto-locked mid-scan — wait for unlock and continue!
+                    got_empty = False
+                    _save_mtp_cp()
+                    ps_reconnects += 1
+                    if self._wait_for_win_mtp_reconnect(mtp_name):
+                        continue
+                    stop_reason = "Экран телефона заблокирован — разблокируйте и продолжите"
                     break
 
                 if stalled_this_run and not self.stop_flag.is_set() and stall_recoveries < max_stall_recoveries:
                     stall_recoveries += 1
-                    offender = last_try_key or last_dir
-                    if offender:
-                        blocked_items.add(offender)
+                    # Block stuck file, never permanently block top-level folders like DCIM or Android
+                    if last_try_key:
+                        blocked_items.add(last_try_key)
+                    elif last_dir and last_dir.count("/") >= 2:
+                        blocked_items.add(last_dir)
                     _save_mtp_cp()
-                    short_off = os.path.basename(offender) if offender else "файл"
+                    short_off = os.path.basename(last_try_key or last_dir) if (last_try_key or last_dir) else "файл"
                     self._ui_post(
                         self._update_progress,
                         min(95.0, 5.0 + (files_processed % 90)),
@@ -5728,6 +5924,33 @@ if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
                     )
                     time.sleep(0.8)
                     continue
+
+                # If PowerShell exited unexpectedly without MTP_DONE / MTP_EMPTY / MTP_NOT_FOUND, retry cleanly!
+                if (
+                    not completed_cleanly
+                    and not got_empty
+                    and not got_not_found
+                    and not self.stop_flag.is_set()
+                    and ps_crash_retries < 12
+                ):
+                    ps_crash_retries += 1
+                    if last_try_key:
+                        blocked_items.add(last_try_key)
+                    _save_mtp_cp()
+                    self._ui_post(
+                        self.status_var.set,
+                        f"Телефон ({mtp_name}): переподключение сеанса ({ps_crash_retries}/12) · Сохранено: {self.found_count}",
+                    )
+                    time.sleep(1.5)
+                    continue
+
+                if not completed_cleanly and not self.stop_flag.is_set() and not stop_reason:
+                    if got_empty:
+                        stop_reason = "Память телефона закрыта — разблокируйте экран"
+                    elif got_not_found:
+                        stop_reason = "Телефон отключился от USB"
+                    else:
+                        stop_reason = "Телефон прервал передачу — нажмите «Начать восстановление» для продолжения"
                 break
 
             if got_empty and self.found_count == 0:
@@ -5746,6 +5969,7 @@ if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
                     f"Телефон «{mtp_name}» отключился. Проверьте кабель, нажмите «Обновить» и повторите.",
                 )
         except Exception as exc:
+            stop_reason = f"Ошибка чтения телефона: {exc}"
             self._ui_post(messagebox.showerror, "Ошибка чтения телефона MTP", str(exc))
         finally:
             popup_stop.set()
@@ -5763,11 +5987,14 @@ if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
                     proc.close()
             shutil.rmtree(stage_root, ignore_errors=True)
             self._write_report(out_dir, f"Телефон MTP: {mtp_name}", scanned, completed_cleanly)
-            self._ui_post(self._finish_scan, scanned, completed_cleanly)
+            self._ui_post(self._finish_scan, scanned, completed_cleanly, stop_reason)
 
     def _phone_worker(self, phone_dir: str, out_dir: str, want_cats: set, phone_zones: dict = None):
         scanned = 0
-        existing_ns, seen, existing_counts, existing_total, existing_bytes = _scan_existing_recovered(out_dir)
+        existing_rows = []
+        existing_ns, seen, existing_counts, existing_total, existing_bytes = _scan_existing_recovered(
+            out_dir, rows_out=existing_rows
+        )
         if existing_total > self.found_count:
             self.found_count = existing_total
             self.file_seq = max(self.file_seq, existing_total)
@@ -5775,6 +6002,9 @@ if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
             for k in self.counts:
                 self.counts[k] = max(self.counts[k], existing_counts.get(k, 0))
             self._ui_post(self._refresh_metrics_label)
+        if existing_rows and not self._recovered_items:
+            for r_path, r_folder, r_fn, r_sz, r_bucket in existing_rows:
+                self._ui_post(self._add_row, r_path, r_folder, r_fn, r_sz, r_bucket)
         completed_cleanly = False
         try:
             manifest_db = os.path.join(phone_dir, "Manifest.db")
@@ -5829,7 +6059,7 @@ if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
             report_path = os.path.join(out_dir, "Отчёт_восстановления.txt")
             now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             lines = [
-                f"ВерниФайл v{VERSION} — Отчёт о восстановлении",
+                f"Лазарь v{VERSION} — Отчёт о восстановлении",
                 "==========================================",
                 f"Дата: {now}",
                 f"Источник: {source_label}",
@@ -5848,6 +6078,12 @@ if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
                 f"  Архивы:            {self.counts['Архивы']}",
                 f"  Аудио:             {self.counts['Аудио']}",
             ]
+            if _WPD_LOAD_ERROR or _WPD_LAST_ERROR:
+                lines.append("")
+                if _WPD_LOAD_ERROR:
+                    lines.append(f"Диагностика WPD (загрузка): {_WPD_LOAD_ERROR}")
+                if _WPD_LAST_ERROR:
+                    lines.append(f"Диагностика WPD (сеанс): {_WPD_LAST_ERROR}")
             with open(report_path, "w", encoding="utf-8") as rf:
                 rf.write("\n".join(lines) + "\n")
         except OSError:
@@ -5869,7 +6105,7 @@ if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
             iid = self.tree.insert("", tk.END, values=(folder, fname, size_str), tags=(tag,))
             self._iid_to_path[iid] = full_path
 
-    def _finish_scan(self, scanned: int, completed_cleanly: bool):
+    def _finish_scan(self, scanned: int, completed_cleanly: bool, reason: str = ""):
         self.is_scanning = False
         self.pause_event.clear()
         self._set_btn_enabled(self.start_btn, True)
@@ -5890,11 +6126,65 @@ if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
                 text=f"✓ Готово! Восстановлено {self.found_count} файлов ({format_size(self.recovered_bytes)})"
             )
             self.done_banner.pack(fill=tk.X, pady=(0, 12), before=self.setup_card)
+        elif reason and not self.stop_flag.is_set():
+            self.status_var.set(f"{reason} · Журнал сохранён · Найдено: {self.found_count}")
         else:
             self.status_var.set(f"Остановлено · Журнал сохранён · Найдено: {self.found_count}")
 
 
+def _run_cli_wpd_self_check(out_file: str = "") -> int:
+    """Headless self-check used during Windows CI build to verify bundled WPD inside the frozen .exe."""
+    mod = _load_win_wpd_module()
+    lines = []
+    ok = False
+    if mod is None:
+        lines.append(f"WPD_FAIL: {_WPD_LOAD_ERROR or 'module is None'}")
+    else:
+        co = _wpd_com_init()
+        try:
+            devs = mod.get_portable_devices()
+            n_devs = len(devs) if devs is not None else 0
+            for d in devs or []:
+                if hasattr(d, "close"):
+                    try:
+                        d.close()
+                    except Exception:
+                        pass
+            pd_cls = getattr(mod, "PortableDevice", None)
+            pdc_cls = getattr(mod, "PortableDeviceContent", None)
+            has_dl = bool(
+                pdc_cls is not None
+                and (hasattr(pdc_cls, "download_file") or hasattr(pdc_cls, "download"))
+            )
+            lines.append(
+                f"WPD_OK: devices={n_devs} has_PortableDevice={pd_cls is not None} "
+                f"has_PortableDeviceContent={pdc_cls is not None} has_download={has_dl}"
+            )
+            ok = True
+        except Exception as exc:
+            lines.append(f"WPD_FAIL: runtime {type(exc).__name__}: {exc}")
+        finally:
+            _wpd_com_uninit(co)
+    msg = "\n".join(lines) + "\n"
+    if out_file:
+        try:
+            with open(out_file, "w", encoding="utf-8") as f:
+                f.write(msg)
+        except OSError:
+            pass
+    try:
+        sys.stdout.write(msg)
+        sys.stdout.flush()
+    except Exception:
+        pass
+    return 0 if ok else 1
+
+
 if __name__ == "__main__":
+    if "--check-wpd" in sys.argv:
+        idx = sys.argv.index("--check-wpd")
+        out_path = sys.argv[idx + 1] if (idx + 1) < len(sys.argv) else ""
+        sys.exit(_run_cli_wpd_self_check(out_path))
     enable_hidpi()
     root = tk.Tk()
     app = VerniFileV5App(root)

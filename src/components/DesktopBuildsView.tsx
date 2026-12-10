@@ -70,7 +70,7 @@ export const DesktopBuildsView: React.FC = () => {
           Оффлайн-версии для Windows, macOS и Linux
         </h1>
         <p className="text-sm sm:text-base text-slate-400 mt-2 max-w-2xl leading-relaxed">
-          ВерниФайл 5.0 — полностью оффлайн-программа для восстановления фото, видео и любых файлов с компьютера, телефона, флешек и дисков. Простой интерфейс в 2 экрана, мгновенный запуск и умная сортировка по папкам.
+          Лазарь 5.0 — полностью оффлайн-программа для восстановления фото, видео и любых файлов с компьютера, телефона, флешек и дисков. Простой интерфейс в 2 экрана, мгновенный запуск и умная сортировка по папкам.
         </p>
       </div>
 
@@ -128,7 +128,7 @@ export const DesktopBuildsView: React.FC = () => {
         <div className="bg-[#111827] border border-slate-800 rounded-xl p-6 mb-6">
           <h2 className="text-sm font-semibold text-slate-100 mb-3.5">
             {version === 'v5'
-              ? 'Что нового в ВерниФайл v5.0'
+              ? 'Что нового в Лазарь v5.0'
               : version === 'v4'
               ? 'Возможности Версии 4.0'
               : version === 'v3'
@@ -158,7 +158,7 @@ export const DesktopBuildsView: React.FC = () => {
               <span>Без интернета</span>
             </div>
             <h2 className="text-xl font-bold text-slate-100">
-              ВерниФайл {version} для {spec.name}
+              Лазарь {version} для {spec.name}
             </h2>
             <p className="text-sm text-slate-400 mt-1">{spec.subtitle}</p>
           </div>
