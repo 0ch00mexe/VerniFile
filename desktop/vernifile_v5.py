@@ -535,42 +535,73 @@ def spawn_wpd_worker_process(cfg_file: str):
 
 
 _WPD_RES_DEFAULT_CACHE = None
+_WPD_RES_DEFAULT_CANDIDATES = None
+_WPD_GETSTREAM_WINNER = None
 _WPD_ISTREAM_READ_PROTO = None
+
+
+def _fill_pkey_guid(pkey_obj, guid_str: str) -> bool:
+    """Populate a COM _tagpropertykey.fmtid safely even when fmtid uses a module-local GUID struct."""
+    try:
+        from comtypes import GUID
+        g = GUID(guid_str)
+        try:
+            pkey_obj.fmtid = g
+            return True
+        except Exception:
+            if ctypes.sizeof(pkey_obj.fmtid) == ctypes.sizeof(g):
+                ctypes.memmove(ctypes.byref(pkey_obj.fmtid), ctypes.byref(g), ctypes.sizeof(g))
+                return True
+    except Exception:
+        pass
+    try:
+        import uuid
+        u = uuid.UUID(guid_str)
+        raw = u.bytes_le
+        if ctypes.sizeof(pkey_obj.fmtid) == 16:
+            buf = (ctypes.c_ubyte * 16)(*raw)
+            ctypes.memmove(ctypes.byref(pkey_obj.fmtid), buf, 16)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _get_wpd_resource_default_candidates(win_access=None) -> list:
+    """Build all valid WPD_RESOURCE_DEFAULT ({E81E79BE-34F0-41BF-B53F-F1A06AE87842}, pid=0) key structs."""
+    global _WPD_RES_DEFAULT_CACHE, _WPD_RES_DEFAULT_CANDIDATES
+    if _WPD_RES_DEFAULT_CANDIDATES:
+        return _WPD_RES_DEFAULT_CANDIDATES
+
+    cands = []
+    if win_access is not None:
+        for attr in ("WPD_RESOURCE_DEFAULT", "_WPD_RESOURCE_DEFAULT"):
+            existing = getattr(win_access, attr, None)
+            if existing is not None:
+                cands.append(existing)
+
+    for mod_name in ("comtypes.gen.PortableDeviceApiLib", "comtypes.gen.PortableDeviceTypesLib"):
+        try:
+            m = importlib.import_module(mod_name)
+            pkey_cls = getattr(m, "_tagpropertykey", None)
+            if pkey_cls is not None:
+                key = pkey_cls()
+                if _fill_pkey_guid(key, "{E81E79BE-34F0-41BF-B53F-F1A06AE87842}"):
+                    key.pid = 0
+                    cands.append(key)
+        except Exception:
+            pass
+
+    if cands:
+        _WPD_RES_DEFAULT_CANDIDATES = cands
+        _WPD_RES_DEFAULT_CACHE = cands[0]
+    return cands
 
 
 def _get_wpd_resource_default(win_access=None):
     """Build or reuse WPD_RESOURCE_DEFAULT ({E81E79BE-34F0-41BF-B53F-F1A06AE87842}, pid=0)."""
-    global _WPD_RES_DEFAULT_CACHE
-    if _WPD_RES_DEFAULT_CACHE is not None:
-        return _WPD_RES_DEFAULT_CACHE
-    if win_access is not None:
-        existing = getattr(win_access, "WPD_RESOURCE_DEFAULT", None)
-        if existing is not None:
-            _WPD_RES_DEFAULT_CACHE = existing
-            return existing
-    try:
-        from comtypes import GUID
-        pkey_cls = None
-        try:
-            from comtypes.gen import PortableDeviceApiLib as _pda
-            pkey_cls = getattr(_pda, "_tagpropertykey", None)
-        except Exception:
-            pass
-        if pkey_cls is None:
-            try:
-                from comtypes.gen import PortableDeviceTypesLib as _pdt
-                pkey_cls = getattr(_pdt, "_tagpropertykey", None)
-            except Exception:
-                pass
-        if pkey_cls is not None:
-            key = pkey_cls()
-            key.fmtid = GUID("{E81E79BE-34F0-41BF-B53F-F1A06AE87842}")
-            key.pid = 0
-            _WPD_RES_DEFAULT_CACHE = key
-            return key
-    except Exception:
-        pass
-    return None
+    cands = _get_wpd_resource_default_candidates(win_access)
+    return cands[0] if cands else None
 
 
 def _get_istream_read_proto():
@@ -601,17 +632,17 @@ def _find_wpd_content_iface(obj):
         pass
     checked = set()
     queue_objs = [obj]
-    for _depth in range(2):
+    for _depth in range(4):
         next_objs = []
         for cur in queue_objs:
             if cur is None or id(cur) in checked:
                 continue
             checked.add(id(cur))
-            # Check explicit common attribute names + __dict__ values
             candidates = []
             for attr in (
                 "content", "_content", "pdc", "_pdc", "device_content", "_device_content",
                 "dev", "_dev", "device", "_device", "parent", "_parent", "port_dev", "_port_dev",
+                "portable_device", "_portable_device", "win_dev", "_win_dev",
             ):
                 try:
                     v = getattr(cur, attr, None)
@@ -621,7 +652,7 @@ def _find_wpd_content_iface(obj):
                     pass
             try:
                 for v in vars(cur).values():
-                    if v is not None:
+                    if v is not None and not isinstance(v, (str, bytes, int, float, bool)):
                         candidates.append(v)
             except Exception:
                 pass
@@ -648,14 +679,68 @@ def _find_wpd_object_id(item) -> str:
     """Extract the WPD object ID string (e.g. 'o1A2') from a PortableDeviceContent wrapper."""
     if item is None:
         return ""
-    for attr in ("object_id", "_object_id", "objectID", "_objectID", "obj_id", "_obj_id", "id", "_id"):
+    for attr in (
+        "object_id", "_object_id", "content_id", "_content_id",
+        "objectID", "_objectID", "obj_id", "_obj_id", "objectid", "_objectid", "id", "_id",
+    ):
         try:
             val = getattr(item, attr, None)
             if isinstance(val, str) and val and "/" not in val and "\\" not in val:
                 return val
         except Exception:
             pass
+    try:
+        for k, val in vars(item).items():
+            kl = str(k).lower()
+            if "id" in kl and not any(bad in kl for bad in ("parent", "device", "dev", "serial", "storage")):
+                if isinstance(val, str) and val and "/" not in val and "\\" not in val:
+                    return val
+    except Exception:
+        pass
     return ""
+
+
+def _invoke_wpd_get_stream(resources, obj_id: str, key_cands: list):
+    """Call IPortableDeviceResources::GetStream across comtypes marshaling variants, caching the winner."""
+    global _WPD_GETSTREAM_WINNER
+
+    def _try_call(k, mode_idx: int):
+        opt_u = ctypes.c_ulong(0)
+        if mode_idx == 0:
+            res = resources.GetStream(obj_id, k, 0, ctypes.byref(opt_u))
+        elif mode_idx == 1:
+            res = resources.GetStream(obj_id, ctypes.byref(k), 0, ctypes.byref(opt_u))
+        elif mode_idx == 2:
+            res = resources.GetStream(obj_id, k, 0, opt_u)
+        elif mode_idx == 3:
+            res = resources.GetStream(obj_id, ctypes.byref(k), 0, opt_u)
+        elif mode_idx == 4:
+            res = resources.GetStream(obj_id, k, 0, 0)
+        else:
+            res = resources.GetStream(obj_id, ctypes.pointer(k), 0, ctypes.pointer(opt_u))
+        return res, int(opt_u.value)
+
+    if _WPD_GETSTREAM_WINNER is not None:
+        ki, mi = _WPD_GETSTREAM_WINNER
+        if ki < len(key_cands):
+            try:
+                return _try_call(key_cands[ki], mi), ""
+            except Exception as exc:
+                if not isinstance(exc, (ctypes.ArgumentError, TypeError)):
+                    return (None, 0), f"GetStream: {type(exc).__name__}: {exc}"[:120]
+
+    last_err = ""
+    for ki, k in enumerate(key_cands):
+        for mi in range(6):
+            try:
+                out = _try_call(k, mi)
+                _WPD_GETSTREAM_WINNER = (ki, mi)
+                return out, ""
+            except Exception as exc:
+                last_err = f"GetStream[k{ki}/m{mi}]: {type(exc).__name__}: {exc}"[:140]
+                if not isinstance(exc, (ctypes.ArgumentError, TypeError)):
+                    return (None, 0), last_err
+    return (None, 0), last_err or "GetStream_failed"
 
 
 def _wpd_fast_download_stream(
@@ -669,13 +754,13 @@ def _wpd_fast_download_stream(
     """
     Download a WPD file directly via IPortableDeviceResources::GetStream + raw C
     ISequentialStream::Read (COM vtable slot #3) into a reusable 256KB-1MB buffer.
-    Bypasses comtypes RemoteRead Python-list marshaling (~100x faster, ~30-50 MB/s),
+    Bypasses comtypes RemoteRead Python-list marshaling (~100x faster, ~20-40 MB/s),
     streams directly to disk with live flushing, and enforces EOF + runaway-size guards.
     Returns (used_fast: bool, bytes_written: int, err: str).
     """
     read_proto = _get_istream_read_proto()
-    key = _get_wpd_resource_default(win_access)
-    if read_proto is None or key is None or content_iface is None or not obj_id:
+    key_cands = _get_wpd_resource_default_candidates(win_access)
+    if read_proto is None or not key_cands or content_iface is None or not obj_id:
         return False, 0, "fast_unavailable"
 
     resources = None
@@ -686,24 +771,19 @@ def _wpd_fast_download_stream(
         if resources is None:
             return False, 0, "transfer_none"
 
-        res = None
-        last_gs_err = None
-        for key_arg in (key, ctypes.byref(key)):
-            try:
-                res = resources.GetStream(obj_id, key_arg, 0, ctypes.c_ulong(0))
-                break
-            except Exception as exc:
-                last_gs_err = exc
+        (res, opt_from_ref), gs_err = _invoke_wpd_get_stream(resources, obj_id, key_cands)
         if res is None:
-            return False, 0, f"GetStream: {type(last_gs_err).__name__}: {last_gs_err}"[:120]
+            return False, 0, gs_err
 
-        opt_buf = 262144
+        opt_buf = opt_from_ref if opt_from_ref > 0 else 262144
         if isinstance(res, tuple):
             for elem in res:
                 if isinstance(elem, int):
-                    opt_buf = int(elem)
+                    if elem > 0:
+                        opt_buf = int(elem)
                 elif isinstance(elem, ctypes.c_ulong):
-                    opt_buf = int(elem.value)
+                    if int(elem.value) > 0:
+                        opt_buf = int(elem.value)
                 elif elem is not None:
                     stream_obj = elem
         else:
@@ -722,7 +802,7 @@ def _wpd_fast_download_stream(
             return False, 0, "vtable_read_null"
 
         read_fn = read_proto(read_addr)
-        chunk_size = max(65536, min(1024 * 1024, opt_buf if opt_buf > 0 else 262144))
+        chunk_size = max(262144, min(1024 * 1024, opt_buf if opt_buf > 0 else 262144))
         buf = ctypes.create_string_buffer(chunk_size)
         buf_view = memoryview(buf)
         max_allowed = (
@@ -748,7 +828,7 @@ def _wpd_fast_download_stream(
                 wf.write(buf_view[:n])
                 total_written += n
                 since_flush += n
-                if since_flush >= 512 * 1024:
+                if since_flush >= 256 * 1024:
                     wf.flush()
                     since_flush = 0
                 if max_allowed > 0 and total_written > max_allowed:
@@ -3639,6 +3719,11 @@ class VerniFileV5App:
             font=(self.mono_font, 9, "bold"),
         )
         style.map(
+            "V5.Treeview.Heading",
+            background=[("active", self.BORDER), ("pressed", self.BORDER_STRONG)],
+            foreground=[("active", self.TEXT_PRIMARY), ("pressed", self.TEXT_PRIMARY)],
+        )
+        style.map(
             "V5.Treeview",
             background=[("selected", self.TEXT_PRIMARY)],
             foreground=[("selected", self.BG_CANVAS)],
@@ -4560,7 +4645,7 @@ class VerniFileV5App:
         self._set_btn_enabled(self.start_btn, False)
         self._set_btn_enabled(self.back_btn, False)
         self._set_btn_enabled(self.pause_btn, True)
-        self.pause_btn.config(text="Пауза")
+        self.pause_btn.config(text="ПАУЗА")
         self._set_btn_enabled(self.stop_btn, True)
         self._set_btn_enabled(self.open_btn, self.found_count > 0)
         self._refresh_metrics_label()
@@ -5754,17 +5839,37 @@ class VerniFileV5App:
                     pass
             _wpd_com_uninit(co_init)
 
-    def _wait_for_win_mtp_reconnect(self, mtp_name: str, max_wait_sec: int = 600) -> bool:
+    def _wait_for_win_mtp_reconnect(
+        self, mtp_name: str, max_wait_sec: int = 600, require_replug: bool = False
+    ) -> bool:
         deadline = time.monotonic() + max_wait_sec
+        saw_unplug = not require_replug
+        if require_replug:
+            try:
+                self._ui_post(self.root.bell)
+            except Exception:
+                pass
         while not self.stop_flag.is_set() and time.monotonic() < deadline:
-            self._ui_post(
-                self.status_var.set,
-                f"Связь с телефоном «{mtp_name}» пропала! Подключите кабель и разблокируйте экран — жду... (Сохранено: {self.found_count})",
-            )
             try:
                 devs = find_windows_mtp_devices()
+            except Exception:
+                devs = []
+
+            if not saw_unplug:
+                if not devs:
+                    saw_unplug = True
+                    self._ui_post(
+                        self.status_var.set,
+                        f"Кабель отключён — теперь ВСТАВЬТЕ кабель обратно и выберите «Передача файлов» (Сохранено: {self.found_count})",
+                    )
+                else:
+                    self._ui_post(
+                        self.status_var.set,
+                        f"Телефон «{mtp_name}» завис на USB — ВЫДЕРНИТЕ кабель и вставьте обратно (Сохранено: {self.found_count})",
+                    )
+            else:
                 if devs:
-                    for _ in range(8):
+                    for _ in range(10):
                         if self.stop_flag.is_set():
                             return False
                         time.sleep(0.25)
@@ -5773,9 +5878,12 @@ class VerniFileV5App:
                         f"Телефон «{mtp_name}» снова на связи! Продолжаю ровно с места остановки...",
                     )
                     return True
-            except Exception:
-                pass
-            for _ in range(8):
+                self._ui_post(
+                    self.status_var.set,
+                    f"Связь с телефоном «{mtp_name}» пропала — подключите кабель и разблокируйте экран (Сохранено: {self.found_count})",
+                )
+
+            for _ in range(6):
                 if self.stop_flag.is_set():
                     return False
                 time.sleep(0.25)
@@ -5879,10 +5987,10 @@ class VerniFileV5App:
         recent_zero_byte_stalls = []
         wpd_stop_reason = ""
         # Proactive WPD session rotation: Huawei/EMUI MTP responder wedges after ~10-20 min
-        # (~150-300 transfers) in one unbroken session. Rotating cleanly every 80 files or 5 min
-        # flushes phone & Windows WPD handles before a freeze can ever happen!
-        wpd_max_files_per_session = 80
-        wpd_max_session_sec = 300.0
+        # in one unbroken session. Rotating cleanly every 60 files or 4 min flushes phone & Windows
+        # WPD handles before a freeze can ever happen!
+        wpd_max_files_per_session = 60
+        wpd_max_session_sec = 240.0
 
         def _wpd_pct() -> float:
             # Smooth living progress that advances visibly across folders & files
@@ -6258,15 +6366,15 @@ class VerniFileV5App:
                                 last_ui_ts = now
 
                             if file_last_bytes > 0:
-                                no_grow_limit = 30.0
+                                no_grow_limit = 22.0
                             elif active_try_fast:
-                                # Direct C IStream writes live to disk immediately
-                                no_grow_limit = 35.0
+                                # Direct C IStream writes live to disk immediately (<1-2s on healthy USB)
+                                no_grow_limit = 18.0
                             elif active_try_size > 0:
-                                # Fallback download_file may buffer in RAM at ~80-200 KB/s before flushing
-                                no_grow_limit = max(90.0, min(300.0, (active_try_size / (50 * 1024)) + 60.0))
+                                # Fallback download_file buffers in RAM before flushing
+                                no_grow_limit = max(35.0, min(120.0, (active_try_size / (150 * 1024)) + 30.0))
                             else:
-                                no_grow_limit = 90.0
+                                no_grow_limit = 45.0
 
                             if active_try_fast:
                                 wall_limit = (
@@ -6374,10 +6482,10 @@ class VerniFileV5App:
                         recent_zero_byte_stalls.clear()
                     blocked_items.add(active_try_key)
 
-                    if len(recent_zero_byte_stalls) >= 3:
-                        # Three consecutive 0-byte stalls = phone MTP responder wedged or screen locked.
-                        # Unblock those innocent files, try automatic software USB/WPD reset (virtual replug)
-                        # before ever bothering the user to touch the cable!
+                    if len(recent_zero_byte_stalls) >= 2:
+                        # Two consecutive 0-byte stalls = phone MTP responder wedged or screen locked.
+                        # Unblock those innocent files, try automatic software USB/WPD reset (if admin),
+                        # or wait for a real cable unplug + replug (never silently spin forever!).
                         for k in recent_zero_byte_stalls:
                             blocked_items.discard(k)
                         recent_zero_byte_stalls.clear()
@@ -6398,22 +6506,17 @@ class VerniFileV5App:
                                 )
                                 continue
                         else:
-                            # Non-admin clean WPD session cooldown first (gives Huawei MtpService time to release handle)
+                            # First attempt: quick 4s clean WPD session cooldown before asking to replug
                             if wpd_reconnects % 2 == 1:
                                 self._ui_post(
                                     self.status_var.set,
-                                    f"Телефон ({mtp_name}): пауза сброса USB-сеанса (5с) · Сохранено: {self.found_count}",
+                                    f"Телефон ({mtp_name}): сброс USB-сеанса (4с) · Сохранено: {self.found_count}",
                                 )
-                                _sleep_interruptible(5.0)
+                                _sleep_interruptible(4.0)
                                 continue
-                        self._ui_post(
-                            self.status_var.set,
-                            f"Телефон ({mtp_name}): не отвечает (проверьте экран/USB) · жду переподключения...",
-                        )
-                        _sleep_interruptible(2.0)
-                        if self._wait_for_win_mtp_reconnect(mtp_name):
+                        if self._wait_for_win_mtp_reconnect(mtp_name, require_replug=True):
                             continue
-                        wpd_stop_reason = "Телефон перестал отвечать — разблокируйте экран и продолжите"
+                        wpd_stop_reason = "Телефон перестал отвечать — переподключите кабель и продолжите"
                         break
 
                     _save_mtp_cp()
@@ -7421,6 +7524,8 @@ def _run_cli_wpd_worker(cfg_file: str) -> int:
         os.makedirs(stage_root, exist_ok=True)
         dev_label = str(safe_attr(dev, "name", "") or target_name or "WPD")
         dev_content_iface = _find_wpd_content_iface(dev)
+        if dev_content_iface is None and top_children:
+            dev_content_iface = _find_wpd_content_iface(top_children[0])
         fast_stream_disabled = False
         emit({
             "t": "WPD_READY",
@@ -7828,14 +7933,15 @@ def _run_cli_wpd_self_check(out_file: str = "") -> int:
                 pdc_cls is not None
                 and (hasattr(pdc_cls, "download_file") or hasattr(pdc_cls, "download"))
             )
-            has_fast_key = _get_wpd_resource_default(mod) is not None
+            fast_cands = _get_wpd_resource_default_candidates(mod)
+            has_fast_key = len(fast_cands) > 0
             has_fast_proto = _get_istream_read_proto() is not None
             lines.append(
                 f"WPD_OK: devices={n_devs} has_PortableDevice={pd_cls is not None} "
                 f"has_PortableDeviceContent={pdc_cls is not None} has_download={has_dl} "
-                f"fast_key={has_fast_key} fast_proto={has_fast_proto}"
+                f"fast_key={has_fast_key}({len(fast_cands)}) fast_proto={has_fast_proto}"
             )
-            ok = True
+            ok = bool(has_fast_key and has_fast_proto)
         except Exception as exc:
             lines.append(f"WPD_FAIL: runtime {type(exc).__name__}: {exc}")
         finally:
