@@ -22,6 +22,7 @@ USB-флешки, карты памяти, внешние и внутренни�
    и итоговый отчёт.
 """
 
+import gc
 import io
 import os
 import re
@@ -407,11 +408,21 @@ _WPD_LOAD_ERROR = ""
 _WPD_LAST_ERROR = ""
 
 
-def _wpd_com_init() -> bool:
+def _wpd_com_init(prefer_mta: bool = True) -> bool:
     if not sys.platform.startswith("win"):
         return False
     try:
+        if prefer_mta and not hasattr(sys, "coinit_flags"):
+            # Microsoft WPD (PortableDeviceApi.dll) is designed for MTA (COINIT_MULTITHREADED = 0);
+            # STA threads without a Windows message pump can deadlock inside IStream::RemoteRead.
+            sys.coinit_flags = 0
         import comtypes
+        if prefer_mta and hasattr(comtypes, "CoInitializeEx"):
+            try:
+                comtypes.CoInitializeEx(0)  # COINIT_MULTITHREADED
+                return True
+            except OSError:
+                pass
         comtypes.CoInitialize()
         return True
     except Exception:
@@ -421,7 +432,7 @@ def _wpd_com_init() -> bool:
 def _wpd_com_uninit(should_uninit: bool):
     if not should_uninit:
         return
-    if threading.current_thread() is threading.main_thread():
+    if threading.current_thread() is threading.main_thread() and "--wpd-worker" not in sys.argv and "--check-wpd" not in sys.argv:
         return
     try:
         import comtypes
@@ -430,6 +441,60 @@ def _wpd_com_uninit(should_uninit: bool):
     except Exception:
         pass
     _win_com_uninit(should_uninit)
+
+
+def _force_kill_process(proc):
+    """Forcibly terminate a child worker process so the OS kernel immediately releases USB/WPD handles."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    if sys.platform.startswith("win"):
+                        try:
+                            subprocess.run(
+                                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=3,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                            )
+                        except Exception:
+                            pass
+    except Exception:
+        pass
+
+
+def spawn_wpd_worker_process(cfg_file: str):
+    """Spawn an isolated, hard-killable WPD worker subprocess (zero console window, clean MTA COM)."""
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, "--wpd-worker", cfg_file]
+    else:
+        cmd = [sys.executable, os.path.abspath(__file__), "--wpd-worker", cfg_file]
+    kwargs = {
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if sys.platform.startswith("win"):
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0
+        kwargs["startupinfo"] = si
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.Popen(cmd, **kwargs)
 
 
 def _load_win_wpd_module():
@@ -4662,12 +4727,24 @@ class VerniFileV5App:
         )
         clean_name = re.sub(r"^\.trashed-\d+-", "", fname)
         dest = self._make_sorted_path(out_dir, top_folder, sub_folder, ext.lstrip("."), clean_name)
-        try:
-            if move_file:
-                shutil.move(fpath, dest)
-            else:
+        moved_ok = False
+        for _mv_try in range(3):
+            try:
+                if move_file:
+                    shutil.move(fpath, dest)
+                else:
+                    shutil.copy2(fpath, dest)
+                moved_ok = True
+                break
+            except OSError:
+                time.sleep(0.12)
+        if not moved_ok and move_file:
+            try:
                 shutil.copy2(fpath, dest)
-        except OSError:
+                moved_ok = True
+            except OSError:
+                moved_ok = False
+        if not moved_ok:
             return fsize
         self._record_found(out_dir, dest, ext.lstrip(".").upper(), fsize, metric_bucket)
         return fsize
@@ -5262,137 +5339,6 @@ class VerniFileV5App:
                     },
                 )
 
-        wpd_stalls = 0
-        wpd_reconnects = 0
-        wpd_ever_worked = False
-        wpd_available = True
-        while wpd_available and not self.stop_flag.is_set() and wpd_stalls < 30 and wpd_reconnects < 30:
-            wpd_abort = threading.Event()
-            wpd_state = {
-                "last_activity": time.monotonic(),
-                "current_item": "",
-                "done_dirs": completed_dirs,
-                "done_files": completed_files,
-                "blocked_items": blocked_items,
-                "existing_ns": existing_ns,
-                "save_cp": _save_mtp_cp,
-                "abort": wpd_abort,
-                "disconnected": False,
-                "result": None,
-            }
-
-            def _wpd_runner(st=wpd_state):
-                try:
-                    st["result"] = self._run_win_wpd_mtp(src, out_dir, stage_root, want_cats, seen, st, zones)
-                except Exception:
-                    st["result"] = (False, 0, False)
-
-            wpd_thread = threading.Thread(target=_wpd_runner, daemon=True)
-            wpd_thread.start()
-            last_wpd_stage_bytes = 0
-            wpd_stalled = False
-            wpd_hard_stuck = False
-            while wpd_thread.is_alive():
-                if self.stop_flag.is_set():
-                    wpd_abort.set()
-                    wpd_thread.join(timeout=2.0)
-                    break
-                if self.pause_event.is_set():
-                    wpd_state["last_activity"] = time.monotonic()
-                    time.sleep(0.25)
-                    continue
-                cur_stage_b = _stage_total_bytes(stage_root)
-                if cur_stage_b != last_wpd_stage_bytes:
-                    last_wpd_stage_bytes = cur_stage_b
-                    wpd_state["last_activity"] = time.monotonic()
-                if (time.monotonic() - wpd_state["last_activity"]) >= 90.0:
-                    wpd_stalled = True
-                    wpd_abort.set()
-                    stuck = wpd_state.get("current_item") or ""
-                    # Only permanently block specific deep files/subfolders, never root/top folders like DCIM or Android
-                    if stuck and stuck.count("/") >= 2:
-                        blocked_items.add(stuck)
-                    _save_mtp_cp()
-                    wpd_stalls += 1
-                    short_st = os.path.basename(stuck) if stuck else "папка"
-                    self._ui_post(
-                        self.status_var.set,
-                        f"Телефон ({mtp_name}): «{short_st}» не отвечает · пропускаю (Сохранено: {self.found_count})...",
-                    )
-                    wpd_thread.join(timeout=3.0)
-                    if wpd_thread.is_alive():
-                        # Do NOT open a second overlapping WPD session while the OS COM handle is still locked!
-                        wpd_hard_stuck = True
-                    break
-                time.sleep(0.25)
-
-            if self.stop_flag.is_set():
-                _save_mtp_cp()
-                shutil.rmtree(stage_root, ignore_errors=True)
-                self._write_report(out_dir, f"Телефон MTP: {mtp_name}", scanned, False)
-                self._ui_post(self._finish_scan, scanned, False)
-                return
-
-            if wpd_hard_stuck:
-                wpd_available = False
-                break
-
-            if wpd_stalled:
-                continue
-
-            if wpd_state["result"] is None:
-                wpd_available = False
-                break
-
-            handled, wpd_scanned, wpd_done = wpd_state["result"]
-            scanned += wpd_scanned
-            if handled:
-                wpd_ever_worked = True
-
-            if wpd_state.get("disconnected"):
-                _save_mtp_cp()
-                wpd_reconnects += 1
-                if self._wait_for_win_mtp_reconnect(mtp_name):
-                    continue
-                shutil.rmtree(stage_root, ignore_errors=True)
-                self._write_report(out_dir, f"Телефон MTP (WPD): {mtp_name}", scanned, False)
-                self._ui_post(self._finish_scan, scanned, False)
-                return
-
-            if not handled:
-                if wpd_ever_worked and wpd_reconnects < 15:
-                    _save_mtp_cp()
-                    wpd_reconnects += 1
-                    if self._wait_for_win_mtp_reconnect(mtp_name):
-                        continue
-                    shutil.rmtree(stage_root, ignore_errors=True)
-                    self._write_report(out_dir, f"Телефон MTP (WPD): {mtp_name}", scanned, False)
-                    self._ui_post(self._finish_scan, scanned, False)
-                    return
-                wpd_available = False
-                break
-
-            if wpd_done:
-                completed_cleanly = True
-                self._clear_checkpoint(out_dir)
-                shutil.rmtree(stage_root, ignore_errors=True)
-                self._write_report(out_dir, f"Телефон MTP (WPD): {mtp_name}", scanned, True)
-                self._ui_post(self._finish_scan, scanned, True)
-                return
-            else:
-                _save_mtp_cp()
-                shutil.rmtree(stage_root, ignore_errors=True)
-                self._write_report(out_dir, f"Телефон MTP (WPD): {mtp_name}", scanned, False)
-                self._ui_post(self._finish_scan, scanned, False)
-                return
-
-        if self.stop_flag.is_set():
-            _save_mtp_cp()
-            shutil.rmtree(stage_root, ignore_errors=True)
-            self._write_report(out_dir, f"Телефон MTP: {mtp_name}", scanned, False)
-            self._ui_post(self._finish_scan, scanned, False)
-            return
-
         allowed_exts = set()
         type_keywords = []
         if "Фото" in want_cats:
@@ -5410,6 +5356,526 @@ class VerniFileV5App:
         if "Аудио" in want_cats:
             allowed_exts |= AUDIO_EXTS
             type_keywords.extend(["mp3", "wav", "m4a", "flac", "ogg", "аудио", "звук", "музык", "audio", "sound"])
+
+        global _WPD_LOAD_ERROR, _WPD_LAST_ERROR
+        wpd_stalls = 0
+        wpd_reconnects = 0
+        wpd_crash_retries = 0
+        wpd_ever_worked = False
+        wpd_available = True
+        wpd_run_idx = 0
+        wpd_files_processed = 0
+        wpd_dirs_done = 0
+        recent_zero_byte_stalls = []
+        wpd_stop_reason = ""
+
+        def _wpd_pct() -> float:
+            # Smooth living progress that advances visibly across folders & files
+            step_val = (wpd_dirs_done * 0.6) + (wpd_files_processed * 0.35)
+            return min(95.0, 5.0 + (step_val % 90.0))
+
+        while wpd_available and not self.stop_flag.is_set() and wpd_stalls < 60 and wpd_reconnects < 30:
+            wpd_run_idx += 1
+            run_stage = os.path.join(stage_root, f"wpd_r_{wpd_run_idx}")
+            os.makedirs(run_stage, exist_ok=True)
+            stop_file = os.path.join(run_stage, "_stop.flag")
+            pause_file = os.path.join(run_stage, "_pause.flag")
+            events_file = os.path.join(run_stage, "_wpd_events.jsonl")
+            cfg_file = os.path.join(run_stage, "_wpd_cfg.json")
+
+            cfg_payload = {
+                "targetPath": mtp_path,
+                "targetName": mtp_name,
+                "stageRoot": run_stage,
+                "stopFile": stop_file,
+                "pauseFile": pause_file,
+                "eventsFile": events_file,
+                "allowedExts": sorted(allowed_exts),
+                "skipItems": sorted(blocked_items | completed_files),
+                "doneDirs": sorted(completed_dirs),
+                "existingNS": [f"{nm}|{sz}" for nm, sz in existing_ns],
+                "zones": zones,
+            }
+            with open(cfg_file, "w", encoding="utf-8") as cf:
+                json.dump(cfg_payload, cf, ensure_ascii=False)
+            with open(events_file, "w", encoding="utf-8") as ef:
+                ef.write("")
+
+            if wpd_run_idx == 1:
+                self._ui_post(self.status_var.set, f"Телефон ({mtp_name}): прямое подключение WPD (без окон Windows)...")
+
+            wpd_proc = None
+            try:
+                wpd_proc = spawn_wpd_worker_process(cfg_file)
+            except Exception as exc:
+                _WPD_LAST_ERROR = f"spawn_wpd_worker: {type(exc).__name__}: {exc}"
+                shutil.rmtree(run_stage, ignore_errors=True)
+                wpd_available = False
+                break
+
+            read_pos = 0
+            done_signal = False
+            wpd_import_failed = False
+            wpd_not_found = False
+            wpd_empty = False
+            wpd_disconnected = False
+            wpd_error_run = False
+            stalled_this_run = False
+            stall_reason = ""
+
+            active_try_key = ""
+            active_try_name = ""
+            active_try_size = 0
+            active_tmp_path = ""
+            file_start_ts = 0.0
+            file_last_grow_ts = 0.0
+            file_last_bytes = -1
+            last_dir = ""
+            last_activity_ts = time.monotonic()
+            last_ui_ts = 0.0
+
+            try:
+                while not done_signal:
+                    if self.stop_flag.is_set():
+                        try:
+                            with open(stop_file, "w", encoding="utf-8") as sf:
+                                sf.write("1")
+                        except OSError:
+                            pass
+                        break
+
+                    if self.pause_event.is_set():
+                        if not os.path.exists(pause_file):
+                            try:
+                                with open(pause_file, "w", encoding="utf-8") as pf:
+                                    pf.write("1")
+                            except OSError:
+                                pass
+                        pause_t0 = time.monotonic()
+                        while self.pause_event.is_set() and not self.stop_flag.is_set():
+                            time.sleep(0.2)
+                        paused_dur = time.monotonic() - pause_t0
+                        last_activity_ts += paused_dur
+                        if active_tmp_path:
+                            file_start_ts += paused_dur
+                            file_last_grow_ts += paused_dur
+                        if os.path.exists(pause_file):
+                            try:
+                                os.remove(pause_file)
+                            except OSError:
+                                pass
+                        continue
+
+                    new_lines = []
+                    try:
+                        with open(events_file, "rb") as ef:
+                            ef.seek(read_pos)
+                            raw_chunk = ef.read()
+                            if raw_chunk:
+                                last_nl = raw_chunk.rfind(b"\n")
+                                if last_nl != -1:
+                                    read_pos += last_nl + 1
+                                    text = raw_chunk[: last_nl + 1].decode("utf-8", errors="replace")
+                                    new_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                    except OSError:
+                        pass
+
+                    for raw_ln in new_lines:
+                        try:
+                            ev = json.loads(raw_ln)
+                        except Exception:
+                            continue
+                        etype = ev.get("t", "")
+                        now = time.monotonic()
+                        last_activity_ts = now
+
+                        if etype == "WPD_IMPORT_FAIL":
+                            _WPD_LOAD_ERROR = str(ev.get("err") or "WPD unavailable")
+                            wpd_import_failed = True
+                            done_signal = True
+                            break
+                        elif etype == "WPD_READY":
+                            wpd_ever_worked = True
+                            recent_zero_byte_stalls.clear()
+                            _WPD_LAST_ERROR = ""
+                            self._ui_post(
+                                self._update_progress,
+                                _wpd_pct(),
+                                f"Телефон ({mtp_name}): подключён по WPD · поиск фото и файлов...",
+                            )
+                            last_ui_ts = now
+                        elif etype == "WPD_NOT_FOUND":
+                            _WPD_LAST_ERROR = str(ev.get("err") or "device not found")
+                            wpd_not_found = True
+                            done_signal = True
+                            break
+                        elif etype == "WPD_EMPTY":
+                            _WPD_LAST_ERROR = str(ev.get("err") or "storages empty")
+                            wpd_empty = True
+                            done_signal = True
+                            break
+                        elif etype == "WPD_DISCONNECTED":
+                            wpd_disconnected = True
+                            done_signal = True
+                            break
+                        elif etype == "WPD_ERROR":
+                            _WPD_LAST_ERROR = str(ev.get("err") or "runtime error")
+                            wpd_error_run = True
+                            done_signal = True
+                            break
+                        elif etype == "WPD_DONE":
+                            completed_cleanly = not self.stop_flag.is_set()
+                            done_signal = True
+                            break
+                        elif etype == "DIR":
+                            last_dir = str(ev.get("rel") or "")
+                            wpd_dirs_done += 1
+                            active_try_key = ""
+                            active_tmp_path = ""
+                            if (now - last_ui_ts) >= 0.25 or wpd_dirs_done <= 3:
+                                self._ui_post(
+                                    self._update_progress,
+                                    _wpd_pct(),
+                                    f"Телефон ({mtp_name}): {last_dir} · Проверено: {wpd_files_processed} · Сохранено: {self.found_count}",
+                                )
+                                last_ui_ts = now
+                        elif etype == "HB":
+                            hb_rel = str(ev.get("rel") or last_dir)
+                            if hb_rel:
+                                last_dir = hb_rel
+                            if (now - last_ui_ts) >= 1.0 and not active_tmp_path:
+                                self._ui_post(
+                                    self._update_progress,
+                                    _wpd_pct(),
+                                    f"Телефон ({mtp_name}): сканирую {last_dir or 'память'} · Проверено: {wpd_files_processed} · Сохранено: {self.found_count}",
+                                )
+                                last_ui_ts = now
+                        elif etype == "SKIP_DONE":
+                            key = str(ev.get("key") or "")
+                            if key:
+                                completed_files.add(key)
+                            wpd_files_processed += 1
+                            active_try_key = ""
+                            active_tmp_path = ""
+                            if (now - last_ui_ts) >= 0.35:
+                                self._ui_post(
+                                    self._update_progress,
+                                    _wpd_pct(),
+                                    f"Телефон ({mtp_name}): проверено {wpd_files_processed} · Сохранено: {self.found_count}",
+                                )
+                                last_ui_ts = now
+                        elif etype == "SKIP_FAIL":
+                            key = str(ev.get("key") or "")
+                            if key:
+                                blocked_items.add(key)
+                                if len(blocked_items) % 5 == 0:
+                                    _save_mtp_cp()
+                            active_try_key = ""
+                            active_tmp_path = ""
+                        elif etype == "DONE_DIR":
+                            rel_done = str(ev.get("rel") or "")
+                            if rel_done:
+                                completed_dirs.add(rel_done)
+                                _save_mtp_cp()
+                        elif etype == "TRY":
+                            active_try_key = str(ev.get("key") or "")
+                            active_try_name = str(ev.get("name") or os.path.basename(active_try_key))
+                            active_try_size = int(ev.get("size") or 0)
+                            active_tmp_path = str(ev.get("tmp") or "")
+                            file_start_ts = now
+                            file_last_grow_ts = now
+                            file_last_bytes = 0
+                            if active_try_size > 0 and not self._check_dest_free_space(out_dir, active_try_size):
+                                self.stop_flag.set()
+                                try:
+                                    with open(stop_file, "w", encoding="utf-8") as sf:
+                                        sf.write("1")
+                                except OSError:
+                                    pass
+                                done_signal = True
+                                break
+                            if (now - last_ui_ts) >= 0.25 or active_try_size >= 4 * 1024 * 1024 or wpd_files_processed == 0:
+                                sz_txt = f" ({format_size(active_try_size)})" if active_try_size > 0 else ""
+                                self._ui_post(
+                                    self._update_progress,
+                                    _wpd_pct(),
+                                    f"Телефон ({mtp_name}): {active_try_name}{sz_txt} · Проверено: {wpd_files_processed} · Сохранено: {self.found_count}",
+                                )
+                                last_ui_ts = now
+                        elif etype == "FILE":
+                            staged_path = str(ev.get("tmp") or "")
+                            rel_dir = str(ev.get("rel") or last_dir)
+                            orig_name = str(ev.get("name") or os.path.basename(staged_path))
+                            fsize_est = int(ev.get("size") or 0)
+                            active_try_key = ""
+                            active_tmp_path = ""
+                            recent_zero_byte_stalls.clear()
+                            wpd_files_processed += 1
+                            got_b = 0
+                            if staged_path and os.path.isfile(staged_path):
+                                got_b = self._process_phone_file(
+                                    staged_path, orig_name, out_dir, want_cats, seen, move_file=True, rel_path=rel_dir
+                                )
+                                scanned += got_b
+                                if got_b > 0:
+                                    clow = re.sub(r"^\.trashed-\d+-", "", orig_name.lower())
+                                    existing_ns.add((clow, fsize_est if fsize_est > 0 else got_b))
+                                if os.path.exists(staged_path):
+                                    try:
+                                        os.remove(staged_path)
+                                    except OSError:
+                                        pass
+                            completed_files.add(f"{rel_dir}/{orig_name}")
+                            last_activity_ts = time.monotonic()
+                            if wpd_files_processed == 1 or wpd_files_processed % 5 == 0:
+                                _save_mtp_cp()
+                            if wpd_files_processed == 1 or (time.monotonic() - last_ui_ts) >= 0.25:
+                                self._ui_post(
+                                    self._update_progress,
+                                    _wpd_pct(),
+                                    f"Телефон ({mtp_name}): проверено {wpd_files_processed} · Сохранено: {self.found_count} ({format_size(self.recovered_bytes)})",
+                                )
+                                last_ui_ts = time.monotonic()
+
+                    if done_signal:
+                        break
+
+                    now = time.monotonic()
+                    if not new_lines:
+                        if wpd_proc.poll() is not None:
+                            # Drain any final events flushed right before process exit
+                            time.sleep(0.15)
+                            try:
+                                with open(events_file, "rb") as ef:
+                                    ef.seek(read_pos)
+                                    tail_txt = ef.read().decode("utf-8", errors="replace")
+                                for ln in tail_txt.splitlines():
+                                    ln = ln.strip()
+                                    if not ln:
+                                        continue
+                                    try:
+                                        ev = json.loads(ln)
+                                    except Exception:
+                                        continue
+                                    et = ev.get("t", "")
+                                    if et == "WPD_IMPORT_FAIL":
+                                        _WPD_LOAD_ERROR = str(ev.get("err") or "WPD unavailable")
+                                        wpd_import_failed = True
+                                    elif et == "WPD_NOT_FOUND":
+                                        wpd_not_found = True
+                                    elif et == "WPD_EMPTY":
+                                        wpd_empty = True
+                                    elif et == "WPD_DISCONNECTED":
+                                        wpd_disconnected = True
+                                    elif et == "WPD_ERROR":
+                                        _WPD_LAST_ERROR = str(ev.get("err") or "runtime error")
+                                        wpd_error_run = True
+                                    elif et == "WPD_DONE":
+                                        completed_cleanly = not self.stop_flag.is_set()
+                            except OSError:
+                                pass
+                            done_signal = True
+                            break
+
+                        # Three ironclad watchdogs:
+                        # 1) Runaway file growth guard (defeats infinite RemoteRead write loops immediately!)
+                        # 2) Per-file zero-progress stall guard (22s if flowing then stopped, 25-90s if 0 bytes)
+                        # 3) Hard per-file wall-clock cap (max ~46s for a 3.3MB photo, up to 600s for huge videos)
+                        if active_tmp_path:
+                            cur_b = 0
+                            try:
+                                if os.path.isfile(active_tmp_path):
+                                    cur_b = os.path.getsize(active_tmp_path)
+                            except OSError:
+                                cur_b = 0
+
+                            if active_try_size > 0:
+                                max_allowed_b = max(active_try_size + 8 * 1024 * 1024, int(active_try_size * 1.35))
+                                if cur_b > max_allowed_b:
+                                    stall_reason = "runaway_size"
+                                    stalled_this_run = True
+                                    break
+
+                            if cur_b > file_last_bytes:
+                                file_last_bytes = cur_b
+                                file_last_grow_ts = now
+                                last_activity_ts = now
+
+                            el_sec = max(0, int(now - file_start_ts))
+                            if (now - last_ui_ts) >= 0.4 and el_sec >= 1:
+                                if cur_b > 0 and active_try_size > 0:
+                                    sz_info = f" ({format_size(cur_b)} / {format_size(active_try_size)} · {el_sec}с)"
+                                elif active_try_size > 0:
+                                    sz_info = f" ({format_size(active_try_size)} · {el_sec}с)"
+                                else:
+                                    sz_info = f" ({el_sec}с)"
+                                self._ui_post(
+                                    self._update_progress,
+                                    _wpd_pct(),
+                                    f"Телефон ({mtp_name}): {active_try_name}{sz_info} · Проверено: {wpd_files_processed} · Сохранено: {self.found_count}",
+                                )
+                                last_ui_ts = now
+
+                            if file_last_bytes > 0:
+                                no_grow_limit = 22.0
+                            elif active_try_size > 0:
+                                no_grow_limit = max(25.0, min(90.0, (active_try_size / (3 * 1024 * 1024)) + 25.0))
+                            else:
+                                no_grow_limit = 30.0
+
+                            wall_limit = (
+                                max(35.0, min(600.0, (active_try_size / (200 * 1024)) + 30.0))
+                                if active_try_size > 0
+                                else 120.0
+                            )
+
+                            if (now - file_last_grow_ts) >= no_grow_limit:
+                                stall_reason = "no_progress"
+                                stalled_this_run = True
+                                break
+                            if (now - file_start_ts) >= wall_limit:
+                                stall_reason = "wall_timeout"
+                                stalled_this_run = True
+                                break
+                        else:
+                            idle_limit = 60.0 if wpd_ever_worked else 30.0
+                            if (now - last_activity_ts) >= idle_limit:
+                                stall_reason = "dir_timeout"
+                                stalled_this_run = True
+                                break
+
+                        time.sleep(0.08)
+            finally:
+                _force_kill_process(wpd_proc)
+                shutil.rmtree(run_stage, ignore_errors=True)
+
+            if self.stop_flag.is_set():
+                _save_mtp_cp()
+                shutil.rmtree(stage_root, ignore_errors=True)
+                self._write_report(out_dir, f"Телефон MTP (WPD): {mtp_name}", scanned, False)
+                self._ui_post(self._finish_scan, scanned, False)
+                return
+
+            if completed_cleanly:
+                self._clear_checkpoint(out_dir)
+                shutil.rmtree(stage_root, ignore_errors=True)
+                self._write_report(out_dir, f"Телефон MTP (WPD): {mtp_name}", scanned, True)
+                self._ui_post(self._finish_scan, scanned, True)
+                return
+
+            if wpd_import_failed:
+                wpd_available = False
+                break
+
+            if stalled_this_run:
+                wpd_stalls += 1
+                if active_try_key:
+                    had_bytes = file_last_bytes > 0
+                    if not had_bytes:
+                        recent_zero_byte_stalls.append(active_try_key)
+                    else:
+                        recent_zero_byte_stalls.clear()
+                    blocked_items.add(active_try_key)
+
+                    if len(recent_zero_byte_stalls) >= 3:
+                        # Three consecutive 0-byte stalls usually means the phone screen auto-locked
+                        # or USB froze — unblock those innocent files and wait for unlock/reconnect!
+                        for k in recent_zero_byte_stalls:
+                            blocked_items.discard(k)
+                        recent_zero_byte_stalls.clear()
+                        _save_mtp_cp()
+                        wpd_reconnects += 1
+                        self._ui_post(
+                            self.status_var.set,
+                            f"Телефон ({mtp_name}): не отвечает (проверьте экран/USB) · жду переподключения...",
+                        )
+                        time.sleep(2.0)
+                        if self._wait_for_win_mtp_reconnect(mtp_name):
+                            continue
+                        wpd_stop_reason = "Телефон перестал отвечать — разблокируйте экран и продолжите"
+                        break
+
+                    _save_mtp_cp()
+                    reason_ru = "бесконечное чтение" if stall_reason == "runaway_size" else "завис"
+                    self._ui_post(
+                        self._update_progress,
+                        _wpd_pct(),
+                        f"Телефон ({mtp_name}): пропуск «{active_try_name}» ({reason_ru}) · продолжаю (Сохранено: {self.found_count})",
+                    )
+                    time.sleep(0.6)
+                    continue
+                else:
+                    if not wpd_ever_worked:
+                        # WPD itself hung during initial handshake — fall back cleanly
+                        _WPD_LAST_ERROR = "WPD initial handshake timeout"
+                        wpd_available = False
+                        break
+                    if last_dir and last_dir.count("/") >= 2:
+                        blocked_items.add(last_dir)
+                    _save_mtp_cp()
+                    short_dir = os.path.basename(last_dir) if last_dir else "папка"
+                    self._ui_post(
+                        self._update_progress,
+                        _wpd_pct(),
+                        f"Телефон ({mtp_name}): пропуск зависшей папки «{short_dir}» · продолжаю...",
+                    )
+                    time.sleep(0.8)
+                    continue
+
+            if wpd_disconnected or (wpd_not_found and (wpd_ever_worked or self.found_count > 0)):
+                _save_mtp_cp()
+                wpd_reconnects += 1
+                if self._wait_for_win_mtp_reconnect(mtp_name):
+                    continue
+                wpd_stop_reason = "Телефон не вернулся на связь"
+                break
+
+            if wpd_empty:
+                if wpd_ever_worked or self.found_count > 0:
+                    _save_mtp_cp()
+                    wpd_reconnects += 1
+                    if self._wait_for_win_mtp_reconnect(mtp_name):
+                        continue
+                    wpd_stop_reason = "Экран телефона заблокирован — разблокируйте и продолжите"
+                    break
+                # Storage locked before recovery even started — let fallback/warning handle cleanly
+                wpd_available = False
+                break
+
+            if wpd_ever_worked and wpd_crash_retries < 15:
+                wpd_crash_retries += 1
+                if active_try_key:
+                    blocked_items.add(active_try_key)
+                _save_mtp_cp()
+                self._ui_post(
+                    self.status_var.set,
+                    f"Телефон ({mtp_name}): перезапуск сеанса WPD ({wpd_crash_retries}/15) · Сохранено: {self.found_count}",
+                )
+                time.sleep(1.0)
+                continue
+
+            if not wpd_ever_worked:
+                wpd_available = False
+                break
+
+            if not wpd_stop_reason:
+                wpd_stop_reason = "Сеанс WPD завершён — нажмите «Начать восстановление» для продолжения"
+            break
+
+        if self.stop_flag.is_set():
+            _save_mtp_cp()
+            shutil.rmtree(stage_root, ignore_errors=True)
+            self._write_report(out_dir, f"Телефон MTP: {mtp_name}", scanned, False)
+            self._ui_post(self._finish_scan, scanned, False)
+            return
+
+        # If WPD already connected and worked, never fall back to noisy Windows Explorer CopyHere popups!
+        if wpd_ever_worked:
+            _save_mtp_cp()
+            shutil.rmtree(stage_root, ignore_errors=True)
+            self._write_report(out_dir, f"Телефон MTP (WPD): {mtp_name}", scanned, False)
+            self._ui_post(self._finish_scan, scanned, False, wpd_stop_reason)
+            return
 
         ps_code = r'''
 param([string]$ConfigFile)
@@ -6132,15 +6598,485 @@ if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
             self.status_var.set(f"Остановлено · Журнал сохранён · Найдено: {self.found_count}")
 
 
+def _run_cli_wpd_worker(cfg_file: str) -> int:
+    """
+    Isolated, hard-killable native Windows WPD (PortableDeviceApi) child worker.
+    Runs in a clean MTA COM apartment (zero Tkinter interference), streams JSON-line
+    events to eventsFile, and releases all WPD/USB handles cleanly on exit or kill.
+    """
+    if sys.platform.startswith("win") and not hasattr(sys, "coinit_flags"):
+        sys.coinit_flags = 0  # COINIT_MULTITHREADED
+
+    try:
+        with open(cfg_file, "r", encoding="utf-8-sig") as cf:
+            cfg = json.load(cf)
+    except Exception:
+        return 2
+
+    target_path = str(cfg.get("targetPath") or "")
+    target_name = str(cfg.get("targetName") or "")
+    stage_root = str(cfg.get("stageRoot") or "")
+    stop_file = str(cfg.get("stopFile") or "")
+    pause_file = str(cfg.get("pauseFile") or "")
+    events_file = str(cfg.get("eventsFile") or "")
+    allowed_exts = {str(e).lower() for e in (cfg.get("allowedExts") or []) if e}
+    skip_low = {str(s).lower() for s in (cfg.get("skipItems") or []) if s}
+    done_dirs_low = {str(d).lower() for d in (cfg.get("doneDirs") or []) if d}
+    existing_ns_low = {str(ns).lower() for ns in (cfg.get("existingNS") or []) if ns}
+    zones = cfg.get("zones") or {"messengers": True, "camera": True, "media": True, "other_android": True}
+
+    def emit(obj: dict):
+        if not events_file:
+            return
+        try:
+            with open(events_file, "a", encoding="utf-8") as ef:
+                ef.write(json.dumps(obj, ensure_ascii=False) + "\n")
+                ef.flush()
+        except OSError:
+            pass
+
+    def should_stop() -> bool:
+        return bool(stop_file and os.path.exists(stop_file))
+
+    def wait_if_paused():
+        while pause_file and os.path.exists(pause_file) and not should_stop():
+            time.sleep(0.25)
+
+    win_access = _load_win_wpd_module()
+    if win_access is None:
+        emit({"t": "WPD_IMPORT_FAIL", "err": _WPD_LOAD_ERROR or "mtp.win_access unavailable"})
+        return 2
+
+    hard_skip_dirs = {
+        "obb", "code_cache", "shader_cache", "gpucache", "webview", "app_webview",
+        "lib", "oat", "dex", "no_backup", "shared_prefs", "databases", "logs", "log", "crash",
+    }
+    skip_names = {".nomedia", "desktop.ini", "thumbs.db"}
+    media_dir_re = re.compile(
+        r"thumb|trash|cache|files|whatsapp|telegram|challegram|viber|vkontakte|instagram|tiktok|dcim|pictures|movies|camera|huawei|download|documents|photo|video|gallery|screenshot|record|изображ|фото|видео|загрузк|документ|камера",
+        re.IGNORECASE,
+    )
+
+    def safe_attr(obj, name: str, default=None):
+        try:
+            return getattr(obj, name, default)
+        except Exception:
+            return default
+
+    def extract_children(node, raise_on_err: bool = False):
+        if node is None:
+            return []
+        if isinstance(node, (list, tuple)):
+            return list(node)
+        gc_fn = safe_attr(node, "get_children", None)
+        if callable(gc_fn):
+            try:
+                res = gc_fn()
+                return list(res) if res else []
+            except Exception:
+                if raise_on_err:
+                    raise
+                return []
+        ch_attr = safe_attr(node, "children", None)
+        if callable(ch_attr):
+            try:
+                res = ch_attr()
+                return list(res) if res else []
+            except Exception:
+                if raise_on_err:
+                    raise
+                return []
+        if isinstance(ch_attr, (list, tuple)):
+            return list(ch_attr)
+        return []
+
+    def get_storages(dev_obj):
+        if dev_obj is None:
+            return []
+        for attempt in range(2):
+            try:
+                get_c = safe_attr(dev_obj, "get_content", None)
+                if callable(get_c):
+                    rc = get_c()
+                    ch = extract_children(rc)
+                    if ch:
+                        return ch
+            except Exception:
+                pass
+            try:
+                ch2 = extract_children(dev_obj)
+                if ch2:
+                    return ch2
+            except Exception:
+                pass
+            open_fn = safe_attr(dev_obj, "open", None)
+            if attempt == 0 and callable(open_fn):
+                try:
+                    open_fn()
+                except Exception:
+                    pass
+            else:
+                break
+        return []
+
+    def is_wpd_dir(item, depth: int) -> bool:
+        if depth == 0:
+            return True
+        ct = safe_attr(item, "content_type", None)
+        if ct in (0, 1):
+            return True
+        ct_s = str(ct or "").lower()
+        if any(k in ct_s for k in ("folder", "functional", "storage", "device")):
+            return True
+        if "file" in ct_s:
+            return False
+        return (safe_attr(item, "size", 0) == 0) and callable(safe_attr(item, "get_children", None)) and ("." not in str(safe_attr(item, "name", "") or ""))
+
+    co_init = False
+    dev = None
+    try:
+        co_init = _wpd_com_init(prefer_mta=True)
+        devs = win_access.get_portable_devices() or []
+        if not devs:
+            emit({"t": "WPD_NOT_FOUND", "err": "get_portable_devices returned empty"})
+            return 0
+
+        preferred = []
+        others = []
+        for d in devs:
+            d_id = str(safe_attr(d, "devicename", "") or safe_attr(d, "serialnumber", "") or "")
+            d_name = str(safe_attr(d, "name", "") or "")
+            d_desc = str(safe_attr(d, "description", "") or "")
+            is_match = False
+            if target_path and d_id and (d_id == target_path or d_id.lower() in target_path.lower() or target_path.lower() in d_id.lower()):
+                is_match = True
+            elif target_name and (
+                d_name == target_name
+                or (d_name and d_name.lower() in target_name.lower())
+                or (d_desc and d_desc.lower() in target_name.lower())
+            ):
+                is_match = True
+            (preferred if is_match else others).append(d)
+
+        top_children = []
+        for cand in preferred + others:
+            ch = get_storages(cand)
+            if ch:
+                dev = cand
+                top_children = ch
+                break
+
+        for d in devs:
+            if d is not dev:
+                close_fn = safe_attr(d, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+
+        if not top_children:
+            emit({"t": "WPD_EMPTY", "err": f"devices={len(devs)} but storage locked/empty"})
+            return 0
+
+        os.makedirs(stage_root, exist_ok=True)
+        dev_label = str(safe_attr(dev, "name", "") or target_name or "WPD")
+        emit({"t": "WPD_READY", "dev": dev_label, "storages": len(top_children)})
+
+        dirs_done = 0
+        items_seen = 0
+        files_downloaded = 0
+        dl_seq = 0
+        consecutive_errors = 0
+        disconnected = False
+        last_hb_ts = time.monotonic()
+
+        def walk_wpd(node, rel_path: str, depth: int, allow_cache: bool = True):
+            nonlocal dirs_done, items_seen, files_downloaded, dl_seq, consecutive_errors, disconnected, last_hb_ts
+            if depth > 14 or should_stop() or disconnected:
+                return
+            wait_if_paused()
+            if should_stop():
+                return
+            rel_low = rel_path.lower()
+            if rel_low in done_dirs_low or rel_low in skip_low:
+                return
+
+            dirs_done += 1
+            emit({"t": "DIR", "rel": rel_path})
+            last_hb_ts = time.monotonic()
+
+            try:
+                children = extract_children(node, raise_on_err=True)
+            except Exception as exc:
+                consecutive_errors += 1
+                if consecutive_errors >= 12:
+                    disconnected = True
+                    emit({"t": "WPD_DISCONNECTED", "err": f"list_dir: {type(exc).__name__}"})
+                return
+            consecutive_errors = 0
+
+            if not children:
+                if not disconnected and not should_stop():
+                    done_dirs_low.add(rel_low)
+                    emit({"t": "DONE_DIR", "rel": rel_path})
+                return
+
+            file_items = []
+            dir_items = []
+            for idx_c, item in enumerate(children):
+                if should_stop() or disconnected:
+                    return
+                if idx_c > 0 and idx_c % 50 == 0:
+                    now_c = time.monotonic()
+                    if (now_c - last_hb_ts) >= 1.5:
+                        emit({"t": "HB", "seen": items_seen, "rel": rel_path})
+                        last_hb_ts = now_c
+                iname = str(safe_attr(item, "name", "") or "").strip()
+                if not iname:
+                    continue
+                ilow = iname.lower()
+                if is_wpd_dir(item, depth + 1):
+                    if ilow in hard_skip_dirs:
+                        continue
+                    if (not allow_cache) and ilow == "cache":
+                        continue
+                    dir_items.append((iname, item))
+                else:
+                    file_items.append((iname, item))
+
+            dir_items.sort(key=lambda pair: _phone_dir_priority(pair[0], rel_path))
+
+            for iname, item in file_items:
+                if should_stop() or disconnected:
+                    return
+                wait_if_paused()
+                if should_stop():
+                    return
+
+                items_seen += 1
+                now_f = time.monotonic()
+                if items_seen % 15 == 0 or (now_f - last_hb_ts) >= 2.0:
+                    emit({"t": "HB", "seen": items_seen, "rel": rel_path})
+                    last_hb_ts = now_f
+
+                low = iname.lower()
+                if low in skip_names:
+                    continue
+
+                item_key = f"{rel_path}/{iname}"
+                item_low = item_key.lower()
+                if item_low in skip_low:
+                    continue
+
+                ext = os.path.splitext(low)[1]
+                is_special = ("thumbdata" in low) or low.startswith(".trashed-")
+                want = False
+                if is_special:
+                    want = True
+                elif ext and ext in allowed_exts:
+                    want = True
+                elif (not ext) and media_dir_re.search(rel_path):
+                    want = True
+                if not want:
+                    continue
+
+                raw_size = safe_attr(item, "size", None)
+                try:
+                    fsize_est = int(raw_size or 0)
+                except Exception:
+                    fsize_est = 0
+                if raw_size is not None and fsize_est == 0 and not is_special:
+                    continue
+
+                clean_low = re.sub(r"^\.trashed-\d+-", "", low)
+                if fsize_est > 0 and not is_special and f"{clean_low}|{fsize_est}" in existing_ns_low:
+                    skip_low.add(item_low)
+                    emit({"t": "SKIP_DONE", "key": item_key})
+                    continue
+
+                dl_seq += 1
+                safe_tmp = re.sub(r'[<>:"/\\|?*]', "_", iname)[:80] or f"item_{dl_seq}"
+                tmp_path = os.path.join(stage_root, f"wpd_{dl_seq}_{safe_tmp}")
+                emit({"t": "TRY", "key": item_key, "name": iname, "size": fsize_est, "tmp": tmp_path})
+
+                dl_err = ""
+                try:
+                    dl_fn = safe_attr(item, "download_file", None)
+                    if not callable(dl_fn):
+                        dl_fn = safe_attr(item, "download", None)
+                    if not callable(dl_fn):
+                        continue
+                    dl_fn(tmp_path)
+                except Exception as exc:
+                    dl_err = f"{type(exc).__name__}: {exc}"[:160]
+
+                if dl_err or (not os.path.isfile(tmp_path)) or os.path.getsize(tmp_path) == 0:
+                    if os.path.exists(tmp_path):
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
+                    skip_low.add(item_low)
+                    emit({"t": "SKIP_FAIL", "key": item_key, "err": dl_err or "empty file"})
+                    consecutive_errors += 1
+                    if consecutive_errors >= 25:
+                        disconnected = True
+                        emit({"t": "WPD_DISCONNECTED", "err": "25 consecutive download failures"})
+                        return
+                    continue
+
+                consecutive_errors = 0
+                files_downloaded += 1
+                skip_low.add(item_low)
+                if fsize_est > 0 and not is_special:
+                    existing_ns_low.add(f"{clean_low}|{fsize_est}")
+                emit({"t": "FILE", "tmp": tmp_path, "rel": rel_path, "name": iname, "size": fsize_est})
+                last_hb_ts = time.monotonic()
+
+                # Synchronous handoff: wait briefly while parent moves/removes tmp_path (usually <5ms, bounded at 12s)
+                wait_start = time.monotonic()
+                wait_hb = wait_start
+                while os.path.exists(tmp_path) and not should_stop():
+                    if (time.monotonic() - wait_start) >= 12.0:
+                        break
+                    time.sleep(0.03)
+                    if (time.monotonic() - wait_hb) >= 3.0:
+                        emit({"t": "HB", "seen": items_seen, "rel": rel_path})
+                        wait_hb = time.monotonic()
+
+                if files_downloaded % 20 == 0:
+                    gc.collect()
+
+            for iname, item in dir_items:
+                if should_stop() or disconnected:
+                    return
+                next_rel = f"{rel_path}/{iname}" if rel_path else iname
+                walk_wpd(item, next_rel, depth + 1, allow_cache=allow_cache)
+
+            if not should_stop() and not disconnected:
+                done_dirs_low.add(rel_low)
+                emit({"t": "DONE_DIR", "rel": rel_path})
+
+        for st in top_children:
+            if should_stop() or disconnected:
+                break
+            st_name = str(safe_attr(st, "name", "") or "Память телефона")
+            emit({"t": "HB", "seen": items_seen, "rel": st_name})
+            try:
+                root_entries = extract_children(st, raise_on_err=True)
+            except Exception as exc:
+                consecutive_errors += 1
+                if consecutive_errors >= 5:
+                    disconnected = True
+                    emit({"t": "WPD_DISCONNECTED", "err": f"storage_root: {type(exc).__name__}"})
+                continue
+
+            root_map = {}
+            root_dirs = []
+            for it in root_entries:
+                nm = str(safe_attr(it, "name", "") or "").strip()
+                if nm and is_wpd_dir(it, 1):
+                    root_map[nm.lower()] = (nm, it)
+                    root_dirs.append((nm, it))
+
+            messenger_pkgs = []
+            other_android_pkgs = []
+            if "android" in root_map and (zones.get("messengers") or zones.get("other_android") or zones.get("camera")):
+                and_name, and_node = root_map["android"]
+                emit({"t": "HB", "seen": items_seen, "rel": f"{st_name}/{and_name}"})
+                try:
+                    and_sub = extract_children(and_node, raise_on_err=True)
+                except Exception:
+                    and_sub = []
+                for sub_it in and_sub:
+                    snm = str(safe_attr(sub_it, "name", "") or "").strip()
+                    if snm.lower() not in ("data", "media"):
+                        continue
+                    emit({"t": "HB", "seen": items_seen, "rel": f"{st_name}/{and_name}/{snm}"})
+                    try:
+                        pkgs = extract_children(sub_it, raise_on_err=True)
+                    except Exception:
+                        pkgs = []
+                    for pkg_it in pkgs:
+                        pnm = str(safe_attr(pkg_it, "name", "") or "").strip()
+                        if not pnm or _is_junk_android_pkg(pnm):
+                            continue
+                        prel = f"{st_name}/{and_name}/{snm}/{pnm}"
+                        if _is_messenger_or_gallery_pkg(pnm):
+                            messenger_pkgs.append((pnm, pkg_it, prel))
+                        else:
+                            other_android_pkgs.append((pnm, pkg_it, prel))
+                messenger_pkgs.sort(key=lambda x: _phone_dir_priority(x[0], "android/data"))
+
+            if zones.get("messengers"):
+                for top_m in ("telegram", "whatsapp", "viber", "vk"):
+                    if top_m in root_map and not should_stop() and not disconnected:
+                        nm, node = root_map[top_m]
+                        walk_wpd(node, f"{st_name}/{nm}", 1, allow_cache=True)
+                for pnm, pkg_it, prel in messenger_pkgs:
+                    if should_stop() or disconnected:
+                        break
+                    walk_wpd(pkg_it, prel, 3, allow_cache=True)
+
+            if zones.get("camera"):
+                for top_c in ("dcim", "camera"):
+                    if top_c in root_map and not should_stop() and not disconnected:
+                        nm, node = root_map[top_c]
+                        walk_wpd(node, f"{st_name}/{nm}", 1, allow_cache=True)
+
+            if zones.get("media"):
+                for top_med in ("screenshots", "pictures", "movies", "recordings", "download", "downloads", "documents", "huawei", "music"):
+                    if top_med in root_map and not should_stop() and not disconnected:
+                        nm, node = root_map[top_med]
+                        walk_wpd(node, f"{st_name}/{nm}", 1, allow_cache=True)
+
+            if zones.get("other_android"):
+                handled_roots = {
+                    "android", "dcim", "camera", "telegram", "whatsapp", "viber", "vk",
+                    "screenshots", "pictures", "movies", "recordings", "download", "downloads",
+                    "documents", "huawei", "music", "alarms", "notifications", "ringtones", "podcasts",
+                }
+                for nm, node in root_dirs:
+                    if nm.lower() in handled_roots or nm.lower() in hard_skip_dirs:
+                        continue
+                    if should_stop() or disconnected:
+                        break
+                    walk_wpd(node, f"{st_name}/{nm}", 1, allow_cache=False)
+                for pnm, pkg_it, prel in other_android_pkgs:
+                    if should_stop() or disconnected:
+                        break
+                    walk_wpd(pkg_it, prel, 3, allow_cache=False)
+
+        if not should_stop() and not disconnected:
+            emit({"t": "WPD_DONE", "dirs": dirs_done, "seen": items_seen, "files": files_downloaded})
+        return 0
+    except Exception as exc:
+        emit({"t": "WPD_ERROR", "err": f"{type(exc).__name__}: {exc}"[:200]})
+        return 1
+    finally:
+        if dev is not None:
+            close_fn = safe_attr(dev, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+        gc.collect()
+        _wpd_com_uninit(co_init)
+
+
 def _run_cli_wpd_self_check(out_file: str = "") -> int:
     """Headless self-check used during Windows CI build to verify bundled WPD inside the frozen .exe."""
+    if sys.platform.startswith("win") and not hasattr(sys, "coinit_flags"):
+        sys.coinit_flags = 0  # COINIT_MULTITHREADED
     mod = _load_win_wpd_module()
     lines = []
     ok = False
     if mod is None:
         lines.append(f"WPD_FAIL: {_WPD_LOAD_ERROR or 'module is None'}")
     else:
-        co = _wpd_com_init()
+        co = _wpd_com_init(prefer_mta=True)
         try:
             devs = mod.get_portable_devices()
             n_devs = len(devs) if devs is not None else 0
@@ -6158,7 +7094,8 @@ def _run_cli_wpd_self_check(out_file: str = "") -> int:
             )
             lines.append(
                 f"WPD_OK: devices={n_devs} has_PortableDevice={pd_cls is not None} "
-                f"has_PortableDeviceContent={pdc_cls is not None} has_download={has_dl}"
+                f"has_PortableDeviceContent={pdc_cls is not None} has_download={has_dl} "
+                f"coinit_flags={getattr(sys, 'coinit_flags', None)}"
             )
             ok = True
         except Exception as exc:
@@ -6181,6 +7118,10 @@ def _run_cli_wpd_self_check(out_file: str = "") -> int:
 
 
 if __name__ == "__main__":
+    if "--wpd-worker" in sys.argv:
+        idx = sys.argv.index("--wpd-worker")
+        cfg_arg = sys.argv[idx + 1] if (idx + 1) < len(sys.argv) else ""
+        sys.exit(_run_cli_wpd_worker(cfg_arg))
     if "--check-wpd" in sys.argv:
         idx = sys.argv.index("--check-wpd")
         out_path = sys.argv[idx + 1] if (idx + 1) < len(sys.argv) else ""
