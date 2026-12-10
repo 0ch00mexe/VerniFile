@@ -1,4 +1,4 @@
-name: Build Offline Desktop Releases (v4)
+name: Build Offline Desktop Releases (v5)
 
 on:
   push:
@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Версия релиза (например v4.0.0) — сразу появится в разделе Releases'
+        description: 'Версия релиза (например v5.0.0) — сразу появится в разделе Releases'
         required: true
-        default: 'v4.0.0'
+        default: 'v5.0.0'
         type: string
 
 permissions:
@@ -62,12 +62,12 @@ jobs:
           py_compile.compile(spec.origin, doraise=True)
           print("WPD MTP OK:", spec.origin)
           '@ | python -
-      - name: Build VerniFile v4 Windows Executable
-        run: pyinstaller --noconfirm --onefile --windowed --hidden-import mtp --hidden-import mtp.win_access --collect-all comtypes --name "VerniFile_v4_Windows" desktop/vernifile_v4.py
+      - name: Build VerniFile v5 Windows Executable
+        run: pyinstaller --noconfirm --onefile --windowed --hidden-import mtp --hidden-import mtp.win_access --collect-all comtypes --name "VerniFile_v5_Windows" desktop/vernifile_v5.py
       - uses: actions/upload-artifact@v4
         with:
-          name: VerniFile_v4_Windows
-          path: dist/VerniFile_v4_Windows.exe
+          name: VerniFile_v5_Windows
+          path: dist/VerniFile_v5_Windows.exe
 
   build-linux:
     runs-on: ubuntu-latest
@@ -81,12 +81,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y python3-tk
           python3 -m pip install --upgrade pip pyinstaller
-      - name: Build VerniFile v4 Linux Binary
-        run: pyinstaller --noconfirm --onefile --windowed --name "VerniFile_v4_Linux" desktop/vernifile_v4.py
+      - name: Build VerniFile v5 Linux Binary
+        run: pyinstaller --noconfirm --onefile --windowed --name "VerniFile_v5_Linux" desktop/vernifile_v5.py
       - uses: actions/upload-artifact@v4
         with:
-          name: VerniFile_v4_Linux
-          path: dist/VerniFile_v4_Linux
+          name: VerniFile_v5_Linux
+          path: dist/VerniFile_v5_Linux
 
   build-macos:
     runs-on: macos-latest
@@ -97,14 +97,14 @@ jobs:
           python-version: '3.12'
       - name: Install PyInstaller
         run: python3 -m pip install --upgrade pip pyinstaller
-      - name: Build VerniFile v4 macOS App
+      - name: Build VerniFile v5 macOS App
         run: |
-          pyinstaller --noconfirm --onefile --windowed --name "VerniFile_v4_macOS" desktop/vernifile_v4.py
-          cd dist && zip -r VerniFile_v4_macOS.zip VerniFile_v4_macOS.app
+          pyinstaller --noconfirm --onefile --windowed --name "VerniFile_v5_macOS" desktop/vernifile_v5.py
+          cd dist && zip -r VerniFile_v5_macOS.zip VerniFile_v5_macOS.app
       - uses: actions/upload-artifact@v4
         with:
-          name: VerniFile_v4_macOS
-          path: dist/VerniFile_v4_macOS.zip
+          name: VerniFile_v5_macOS
+          path: dist/VerniFile_v5_macOS.zip
 
   publish-windows-linux:
     needs: [build-windows, build-linux]
@@ -112,11 +112,11 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: VerniFile_v4_Windows
+          name: VerniFile_v5_Windows
           path: release-artifacts
       - uses: actions/download-artifact@v4
         with:
-          name: VerniFile_v4_Linux
+          name: VerniFile_v5_Linux
           path: release-artifacts
       - name: Publish Windows & Linux to GitHub Release immediately
         uses: softprops/action-gh-release@v2
@@ -125,8 +125,8 @@ jobs:
           name: ВерниФайл ${{ inputs.release_tag || github.ref_name }}
           make_latest: true
           files: |
-            release-artifacts/VerniFile_v4_Windows.exe
-            release-artifacts/VerniFile_v4_Linux
+            release-artifacts/VerniFile_v5_Windows.exe
+            release-artifacts/VerniFile_v5_Linux
 
   publish-macos:
     needs: [publish-windows-linux, build-macos]
@@ -134,7 +134,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: VerniFile_v4_macOS
+          name: VerniFile_v5_macOS
           path: release-artifacts
       - name: Attach macOS build to the same GitHub Release
         uses: softprops/action-gh-release@v2
@@ -142,4 +142,4 @@ jobs:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
           name: ВерниФайл ${{ inputs.release_tag || github.ref_name }}
           files: |
-            release-artifacts/VerniFile_v4_macOS.zip
+            release-artifacts/VerniFile_v5_macOS.zip

@@ -248,7 +248,7 @@ export default function App() {
   const handleLoadUserFile = async (file: File) => {
     if (file.size > 256 * 1024 * 1024) {
       setScanError(
-        'Файл больше 256 МБ. Для дисков, SSD и телефонов скачайте оффлайн-версию ВерниФайл v4.0 для Windows, macOS или Linux.'
+        'Файл больше 256 МБ. Для дисков ПК, флешек и телефонов скачайте оффлайн-версию ВерниФайл v5.0.'
       );
       setActiveTab('recovery');
       return;
@@ -445,7 +445,7 @@ export default function App() {
         data: f.data,
       }))
     );
-    triggerBlobDownload(zipBlob, 'VerniFile_v4_Recovered.zip');
+    triggerBlobDownload(zipBlob, 'VerniFile_v5_Recovered.zip');
   };
 
   const handleDrop = (e: React.DragEvent) => {
@@ -458,7 +458,7 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#0B1120] text-slate-100">
+    <div className="min-h-screen flex flex-col bg-[#090D16] text-slate-100">
       {/* Hidden image & folder pickers */}
       <input
         ref={fileInputRef}
@@ -518,7 +518,7 @@ export default function App() {
                   : 'border-transparent text-slate-400 hover:text-slate-100'
               }`}
             >
-              Оффлайн-версии v4
+              Оффлайн-версии
             </button>
             <button
               type="button"
@@ -539,7 +539,7 @@ export default function App() {
               onClick={() => setActiveTab('desktop')}
               className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-500"
             >
-              Скачать v4.0
+              Скачать v5.0
             </button>
           </div>
         </div>
@@ -562,7 +562,7 @@ export default function App() {
               activeTab === 'desktop' ? 'text-blue-400 font-semibold' : 'text-slate-400'
             }`}
           >
-            Оффлайн-версии v4
+            Оффлайн-версии
           </button>
           <button
             type="button"
@@ -773,17 +773,17 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Desktop v4 Link */}
+              {/* Desktop v5 Link */}
               <div className="pt-5 border-t border-slate-800">
                 <p className="text-xs text-slate-400 leading-relaxed">
-                  Для телефонов Android (кэш Telegram/WhatsApp/VK, автопереподключение по USB), дисков на 1 ТБ+ и 4K-видео до 64 ГБ скачайте Версию 4.0 для ПК:
+                  Для дисков компьютера (Корзина + NTFS), флешек и телефонов Android скачайте настольную версию:
                 </p>
                 <button
                   type="button"
                   onClick={() => setActiveTab('desktop')}
                   className="mt-2 text-xs font-semibold text-blue-400 hover:text-blue-300 transition-colors"
                 >
-                  Скачать ВерниФайл v4.0 (Windows / macOS / Linux) →
+                  Скачать ВерниФайл v5.0 →
                 </button>
               </div>
             </aside>
@@ -867,48 +867,48 @@ export default function App() {
                   </div>
 
                   <h1 className="text-2xl sm:text-3xl font-bold text-slate-100 tracking-tight text-balance max-w-xl mx-auto">
-                    ВерниФайл 4.0 — восстановление с умной сортировкой
+                    ВерниФайл 5.0 — восстановление фото и файлов
                   </h1>
                   <p className="text-sm sm:text-base text-slate-400 mt-3 max-w-xl mx-auto leading-relaxed">
-                    Полностью оффлайн. Находит целые фото, видео, документы и кэш мессенджеров (Telegram, WhatsApp, VK) и сразу раскладывает Фото с камеры, Скриншоты, Картинки и Видео в разные папки.
+                    Полностью оффлайн. Возвращает удалённые фото, видео, документы и кэш мессенджеров с компьютера, флешек и телефона — и сам раскладывает всё по чистым папкам.
                   </p>
 
                   <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
                     <button
                       type="button"
-                      onClick={() => void handleConnectFolderSource('USB / Флешка')}
+                      onClick={() => setActiveTab('desktop')}
                       className="px-6 py-3 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-blue-500"
                     >
-                      Выбрать подключённую флешку
+                      Скачать ВерниФайл v5.0 для ПК
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleConnectFolderSource('Телефон')}
+                      onClick={() => void handleConnectFolderSource('USB / Флешка')}
                       className="px-5 py-3 text-sm font-semibold text-slate-200 bg-slate-800 border border-slate-700 hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
                     >
-                      Восстановить с телефона
+                      Проверить папку / флешку здесь
                     </button>
                     <button
                       type="button"
                       onClick={() => void handleRunSampleDisk()}
                       className="px-5 py-3 text-sm font-medium text-slate-300 bg-slate-900 border border-slate-800 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
                     >
-                      Проверить на тестовой флешке
+                      Тестовый образ
                     </button>
                   </div>
 
                   <div className="mt-9 pt-6 border-t border-slate-800 grid grid-cols-1 sm:grid-cols-3 gap-5 text-left max-w-2xl mx-auto">
                     <div>
-                      <div className="text-xs font-semibold text-slate-100">1. Умные папки v4.0</div>
-                      <div className="text-xs text-slate-400 mt-1">Скриншоты, картинки, фото с камеры, записи экрана и мессенджеры больше не в куче.</div>
+                      <div className="text-xs font-semibold text-slate-100">1. Компьютер и флешки</div>
+                      <div className="text-xs text-slate-400 mt-1">Корзина Windows ($Recycle.Bin), таблица NTFS и глубокий поиск до 64 ГБ.</div>
                     </div>
                     <div>
-                      <div className="text-xs font-semibold text-slate-100">2. Кэш Android и TG</div>
-                      <div className="text-xs text-slate-400 mt-1">Настольная v4.0 сразу заходит в кэш Telegram, WhatsApp, VK и Viber на телефоне.</div>
+                      <div className="text-xs font-semibold text-slate-100">2. Телефон и мессенджеры</div>
+                      <div className="text-xs text-slate-400 mt-1">Сразу проверяет кэш Telegram, WhatsApp, VK, камеру и скриншоты с автопереподключением.</div>
                     </div>
                     <div>
-                      <div className="text-xs font-semibold text-slate-100">3. Без потерь при обрыве</div>
-                      <div className="text-xs text-slate-400 mt-1">При отходе кабеля журнал сохраняется, а уже спасённые файлы не скачиваются повторно.</div>
+                      <div className="text-xs font-semibold text-slate-100">3. Чистый порядок в папках</div>
+                      <div className="text-xs text-slate-400 mt-1">Отдельно Фото с камеры, Скриншоты, Картинки, Мессенджеры и Видео.</div>
                     </div>
                   </div>
                 </div>
@@ -1161,7 +1161,7 @@ export default function App() {
       {/* Quiet Footer */}
       <footer className="border-t border-slate-800 bg-[#111827] mt-10">
         <div className="max-w-[1440px] mx-auto px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-400">
-          <span>ВерниФайл v4.0 · Полностью оффлайн · Внешние сетевые запросы заблокированы</span>
+          <span>ВерниФайл v5.0 · Полностью оффлайн · Внешние сетевые запросы заблокированы</span>
           <div className="flex items-center gap-4">
             <button
               type="button"

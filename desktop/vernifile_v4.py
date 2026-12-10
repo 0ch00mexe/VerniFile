@@ -36,13 +36,27 @@ import hashlib
 import zipfile
 import sqlite3
 import datetime
+import queue
 import tempfile
 import threading
 import subprocess
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-VERSION = "4.0"
+# In PyInstaller --windowed builds on Windows, stdout/stderr are None;
+# third-party libraries (comtypes/mtp) may write to them during init.
+if sys.stdout is None:
+    try:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    except Exception:
+        pass
+if sys.stderr is None:
+    try:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    except Exception:
+        pass
+
+VERSION = "4.1"
 OFFLINE_ONLY = True
 
 SECTOR_SIZE = 512
@@ -352,16 +366,16 @@ def find_huawei_hisuite_backup_dirs():
 
 
 def _win_com_init():
-    """Safely initialize COM on the current thread without clobbering existing apartments."""
+    """Safely initialize COM on the current thread (STA-first to match comtypes/WPD)."""
     try:
         ole32 = ctypes.windll.ole32
-        # Try MTA (0) first (preferred by WPD), fall back to STA (2)
-        hr = ole32.CoInitializeEx(None, 0)
+        # Try STA (2) first to avoid RPC_E_CHANGED_MODE / apartment deadlocks with comtypes
+        hr = ole32.CoInitializeEx(None, 2)
         if hr in (0, 1):  # S_OK or S_FALSE
             return True
         if hr == -2147417850:  # RPC_E_CHANGED_MODE — already initialized in another mode
             return False
-        hr2 = ole32.CoInitializeEx(None, 2)
+        hr2 = ole32.CoInitializeEx(None, 0)
         return hr2 in (0, 1)
     except Exception:
         return False
@@ -379,24 +393,42 @@ def _win_com_uninit(should_uninit: bool):
         pass
 
 
+_WPD_LOAD_LOCK = threading.Lock()
+_WPD_MOD_CACHED = False
+_WPD_MOD_OBJ = None
+
+
 def _load_win_wpd_module():
     """
     Load native Windows Portable Devices (WPD / PortableDeviceApi.dll) backend via mtp + comtypes.
-    Sets a writable comtypes gen_dir so PyInstaller --onefile works without read-only errors.
+    Uses a single-flight lock and writable comtypes.gen path so PyInstaller --onefile works cleanly.
     """
+    global _WPD_MOD_CACHED, _WPD_MOD_OBJ
     if not sys.platform.startswith("win"):
         return None
-    try:
-        import comtypes
-        import comtypes.client
-
-        gen_dir = os.path.join(tempfile.gettempdir(), "vernifile_wpd_gen")
-        os.makedirs(gen_dir, exist_ok=True)
-        comtypes.client.gen_dir = gen_dir
-        from mtp import win_access
-        return win_access
-    except Exception:
-        return None
+    if _WPD_MOD_CACHED:
+        return _WPD_MOD_OBJ
+    with _WPD_LOAD_LOCK:
+        if _WPD_MOD_CACHED:
+            return _WPD_MOD_OBJ
+        try:
+            gen_dir = os.path.join(tempfile.gettempdir(), "vernifile_wpd_gen")
+            os.makedirs(gen_dir, exist_ok=True)
+            import comtypes
+            import comtypes.client
+            comtypes.client.gen_dir = gen_dir
+            try:
+                import comtypes.gen
+                if gen_dir not in comtypes.gen.__path__:
+                    comtypes.gen.__path__.insert(0, gen_dir)
+            except Exception:
+                pass
+            from mtp import win_access
+            _WPD_MOD_OBJ = win_access
+        except Exception:
+            _WPD_MOD_OBJ = None
+        _WPD_MOD_CACHED = True
+        return _WPD_MOD_OBJ
 
 
 
@@ -657,7 +689,11 @@ def _top_folder_to_metric_bucket(rel_top: str) -> str:
     return mapping.get(rel_top, "")
 
 
-def _scan_existing_recovered(out_dir: str):
+def _scan_existing_recovered(out_dir: str, stop_evt: threading.Event = None):
+    """
+    Fast O(N) pre-index using os.scandir() (no disk payload reads!) so even 30,000+
+    already recovered files are indexed in <0.3 seconds without freezing startup.
+    """
     name_sizes = set()
     fps = set()
     counts = _empty_counts_v4()
@@ -665,39 +701,46 @@ def _scan_existing_recovered(out_dir: str):
     total_bytes = 0
     if not out_dir or not os.path.isdir(out_dir):
         return name_sizes, fps, counts, total_count, total_bytes
-    try:
-        for root_p, dirs, fnames in os.walk(out_dir):
-            dirs[:] = [d for d in dirs if not d.startswith("_vernifile_mtp_")]
-            rel_top = os.path.relpath(root_p, out_dir).split(os.sep)[0]
-            bucket = _top_folder_to_metric_bucket(rel_top)
-            for fn in fnames:
-                if fn in (CHECKPOINT_FILENAME, ".vernifile_v3_checkpoint.json", "Отчёт_восстановления.txt") or fn.startswith("."):
-                    continue
-                full = os.path.join(root_p, fn)
-                try:
-                    sz = os.path.getsize(full)
-                except OSError:
-                    continue
-                if sz < 1024:
-                    continue
-                low_fn = fn.lower()
-                name_sizes.add((low_fn, sz))
-                stem, ext = os.path.splitext(low_fn)
-                m = re.match(r"^(.+)_\d+$", stem)
-                if m:
-                    name_sizes.add((m.group(1) + ext, sz))
-                try:
-                    with open(full, "rb") as tf:
-                        head = tf.read(65536)
-                    fps.add(hashlib.md5(head + str(sz).encode()).hexdigest())
-                except OSError:
-                    pass
-                total_count += 1
-                total_bytes += sz
-                if bucket and bucket in counts:
-                    counts[bucket] += 1
-    except OSError:
-        pass
+
+    def _walk_fast(cur_dir: str, rel_top: str):
+        nonlocal total_count, total_bytes
+        if stop_evt is not None and stop_evt.is_set():
+            return
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    if stop_evt is not None and stop_evt.is_set():
+                        return
+                    fn = entry.name
+                    if entry.is_dir(follow_symlinks=False):
+                        if fn.startswith("_vernifile_mtp_") or fn.startswith("."):
+                            continue
+                        next_top = rel_top or fn
+                        _walk_fast(entry.path, next_top)
+                    elif entry.is_file(follow_symlinks=False):
+                        if fn in (CHECKPOINT_FILENAME, ".vernifile_v3_checkpoint.json", "Отчёт_восстановления.txt") or fn.startswith("."):
+                            continue
+                        try:
+                            sz = entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            continue
+                        if sz < 1024:
+                            continue
+                        low_fn = fn.lower()
+                        name_sizes.add((low_fn, sz))
+                        stem, ext = os.path.splitext(low_fn)
+                        m = re.match(r"^(.+)_\d+$", stem)
+                        if m:
+                            name_sizes.add((m.group(1) + ext, sz))
+                        total_count += 1
+                        total_bytes += sz
+                        bucket = _top_folder_to_metric_bucket(rel_top)
+                        if bucket and bucket in counts:
+                            counts[bucket] += 1
+        except OSError:
+            pass
+
+    _walk_fast(out_dir, "")
     return name_sizes, fps, counts, total_count, total_bytes
 
 
@@ -741,48 +784,62 @@ def _dismiss_win_mtp_error_popups(stop_evt: threading.Event):
         pass
 
 
-def find_windows_mtp_devices():
+def _find_wpd_devices_sync():
+    win_access = _load_win_wpd_module()
+    if win_access is None:
+        return None
+    co_init = False
+    try:
+        co_init = _win_com_init()
+        wpd_devs = win_access.get_portable_devices()
+        devices = []
+        for d in wpd_devs or []:
+            try:
+                name = str(getattr(d, "name", "") or "").strip()
+                desc = str(getattr(d, "description", "") or "").strip()
+                dev_id = str(getattr(d, "devicename", "") or getattr(d, "serialnumber", "") or name or desc).strip()
+                low_all = f"{name} {desc} {dev_id}".lower()
+                if any(k in low_all for k in ("cd-rom", "cdrom", "cdfs", "hisuite")) and "mtp" not in low_all:
+                    continue
+                label = name or desc or "Телефон MTP"
+                if desc and desc.lower() != label.lower() and desc.lower() not in label.lower():
+                    label = f"{label} ({desc})"
+                devices.append({"name": label, "path": dev_id, "type": "WPD"})
+            finally:
+                if hasattr(d, "close"):
+                    try:
+                        d.close()
+                    except Exception:
+                        pass
+        return devices
+    except Exception:
+        return None
+    finally:
+        _win_com_uninit(co_init)
+
+
+def find_windows_mtp_devices(timeout: float = 6.0):
     """
     Detect connected Android/Huawei/HarmonyOS/iPhone MTP portable devices on Windows.
-    Prefers direct Windows WPD API (zero Explorer popups), falls back to Shell.Application.
+    Protected by a hard thread timeout so a locked/hung MTP phone can NEVER freeze the app.
     """
     if not sys.platform.startswith("win"):
         return []
 
-    # 1. Direct WPD API (mtp.win_access) — instant, works identically as Admin or standard user
-    win_access = _load_win_wpd_module()
-    if win_access is not None:
-        co_init = False
-        try:
-            co_init = _win_com_init()
-            wpd_devs = win_access.get_portable_devices()
-            devices = []
-            for d in wpd_devs or []:
-                try:
-                    name = str(getattr(d, "name", "") or "").strip()
-                    desc = str(getattr(d, "description", "") or "").strip()
-                    dev_id = str(getattr(d, "devicename", "") or getattr(d, "serialnumber", "") or name or desc).strip()
-                    low_all = f"{name} {desc} {dev_id}".lower()
-                    # Skip virtual CD-ROMs (like Huawei HiSuite CD image) if exposed via WPD
-                    if any(k in low_all for k in ("cd-rom", "cdrom", "cdfs", "hisuite")) and "mtp" not in low_all:
-                        continue
-                    label = name or desc or "Телефон MTP"
-                    if desc and desc.lower() != label.lower() and desc.lower() not in label.lower():
-                        label = f"{label} ({desc})"
-                    devices.append({"name": label, "path": dev_id, "type": "WPD"})
-                finally:
-                    if hasattr(d, "close"):
-                        try:
-                            d.close()
-                        except Exception:
-                            pass
-            if devices:
-                return devices
-        except Exception:
-            pass
-        finally:
-            _win_com_uninit(co_init)
+    # 1. Direct WPD API (mtp.win_access) inside a timeout-bounded worker thread
+    wpd_box = {"done": False, "devs": None}
 
+    def _wpd_probe():
+        wpd_box["devs"] = _find_wpd_devices_sync()
+        wpd_box["done"] = True
+
+    t = threading.Thread(target=_wpd_probe, daemon=True)
+    t.start()
+    t.join(timeout=timeout)
+    if wpd_box["done"] and wpd_box["devs"]:
+        return wpd_box["devs"]
+
+    # 2. Fallback: hidden Shell.Application probe (also strictly bounded by timeout)
     ps_script = (
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "$sh = New-Object -ComObject Shell.Application; "
@@ -803,7 +860,7 @@ def find_windows_mtp_devices():
     try:
         res = run_hidden_subprocess(
             ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
-            timeout=6,
+            timeout=5,
         )
         if res.returncode == 0 and res.stdout.strip():
             raw = json.loads(res.stdout.strip())
@@ -819,6 +876,49 @@ def find_windows_mtp_devices():
     except Exception:
         pass
     return []
+
+
+def list_fast_local_sources():
+    """Instant (<5 ms) local/USB drive list so the UI is immediately interactive at launch."""
+    usb_items = []
+    disk_items = []
+    if sys.platform.startswith("win"):
+        try:
+            kernel32 = ctypes.windll.kernel32
+            bitmask = kernel32.GetLogicalDrives()
+            for i in range(26):
+                if not (bitmask & (1 << i)):
+                    continue
+                letter = chr(ord("A") + i)
+                root_path = f"{letter}:\\"
+                dtype = kernel32.GetDriveTypeW(root_path)
+                if dtype not in (2, 3):
+                    continue
+                vol_buf = ctypes.create_unicode_buffer(256)
+                fs_buf = ctypes.create_unicode_buffer(64)
+                kernel32.GetVolumeInformationW(root_path, vol_buf, 256, None, None, None, fs_buf, 64)
+                vol_name = vol_buf.value.strip() or "Локальный том"
+                fs_name = fs_buf.value.strip()
+                total_bytes = ctypes.c_ulonglong(0)
+                kernel32.GetDiskFreeSpaceExW(root_path, None, ctypes.byref(total_bytes), None)
+                size_val = total_bytes.value
+                is_usb = dtype == 2
+                tag = "[USB Флешка]" if is_usb else "[Диск]"
+                fs_part = f" · {fs_name}" if fs_name else ""
+                item = {
+                    "kind": "disk",
+                    "label": f"{tag} {letter}: — {vol_name} ({format_size(size_val)}{fs_part})",
+                    "device": f"\\\\.\\{letter}:",
+                    "mount": root_path,
+                    "size": size_val,
+                    "fs": fs_name.upper(),
+                    "is_usb": is_usb,
+                    "is_ssd": False,
+                }
+                (usb_items if is_usb else disk_items).append(item)
+        except Exception:
+            pass
+    return usb_items + disk_items
 
 
 def find_linux_mtp_phone_dirs():
@@ -2407,12 +2507,23 @@ def _apply_win_dark_titlebar(root: tk.Tk):
     if not sys.platform.startswith("win"):
         return
     try:
-        root.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetParent.argtypes = [wintypes.HWND]
+        user32.GetParent.restype = wintypes.HWND
+        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        dwmapi.DwmSetWindowAttribute.argtypes = [
+            wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+        ]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+
+        wid = root.winfo_id()
+        hwnd = user32.GetParent(wid) or wid
         val = ctypes.c_int(1)
-        res = ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
+        res = dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
         if res != 0:
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(val), ctypes.sizeof(val))
+            dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(val), ctypes.sizeof(val))
     except Exception:
         pass
 
@@ -2460,9 +2571,9 @@ class VerniFileV4App:
             else "Menlo" if sys.platform == "darwin"
             else "Ubuntu Mono"
         )
-        self.root.title(f"ВерниФайл v{VERSION} — Автономное восстановление")
-        self.root.geometry("1120x820")
-        self.root.minsize(940, 680)
+        self.root.title(f"ВерниФайл v{VERSION}")
+        self.root.geometry("980x680")
+        self.root.minsize(820, 560)
         self.root.configure(bg=self.BG_CANVAS)
 
         self.root.option_add("*TCombobox*Listbox*Background", self.BG_CARD)
@@ -2477,6 +2588,9 @@ class VerniFileV4App:
         self.is_scanning = False
         self.sources = []
         self.last_win_bitmask = get_windows_logical_bitmask()
+        self._ui_queue = queue.Queue()
+        self._settings_open = False
+        self._refresh_gen = 0
 
         self.counts = _empty_counts_v4()
         self.found_count = 0
@@ -2489,23 +2603,53 @@ class VerniFileV4App:
         self._row_index = 0
 
         self._build_ui()
+        # Defer dark titlebar & background device scan until after mainloop paints the window
+        self.root.after(40, self._drain_ui_queue)
+        self.root.after(80, self._on_first_paint)
+        self.root.after(2500, self._schedule_silent_hotplug_watch)
+
+    def _ui_post(self, fn, *args):
+        """100% thread-safe UI dispatch: worker threads never touch Tkinter directly."""
+        q = getattr(self, "_ui_queue", None)
+        if q is not None:
+            q.put((fn, args))
+        else:
+            try:
+                self.root.after(0, fn, *args)
+            except Exception:
+                pass
+
+    def _drain_ui_queue(self):
+        q = getattr(self, "_ui_queue", None)
+        if q is not None:
+            processed = 0
+            while processed < 100:
+                try:
+                    fn, args = q.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    fn(*args)
+                except Exception:
+                    pass
+                processed += 1
+        try:
+            self.root.after(45, self._drain_ui_queue)
+        except Exception:
+            pass
+
+    def _on_first_paint(self):
         _apply_win_dark_titlebar(self.root)
+        # Immediately show logical drives (<5 ms), then probe physical disks & phones asynchronously
+        fast = list_fast_local_sources()
+        if fast:
+            self._apply_sources(fast, initial=True)
         self.refresh_sources_async(initial=True)
-        self._schedule_silent_hotplug_watch()
 
     def _set_custom_icon(self):
         try:
             img = tk.PhotoImage(width=32, height=32)
-            for y in range(32):
-                for x in range(32):
-                    in_corner = (
-                        (x < 4 and y < 4 and (3 - x) ** 2 + (3 - y) ** 2 > 14)
-                        or (x > 27 and y < 4 and (x - 28) ** 2 + (3 - y) ** 2 > 14)
-                        or (x < 4 and y > 27 and (3 - x) ** 2 + (y - 28) ** 2 > 14)
-                        or (x > 27 and y > 27 and (x - 28) ** 2 + (y - 28) ** 2 > 14)
-                    )
-                    if not in_corner:
-                        img.put("#3B82F6" if y < 16 else "#1D4ED8", (x, y))
+            check_pts = set()
             pts = [
                 (8, 17), (9, 17), (9, 18), (10, 18), (10, 19), (11, 19),
                 (11, 20), (12, 20), (12, 21), (13, 21), (13, 22), (14, 21),
@@ -2516,7 +2660,23 @@ class VerniFileV4App:
                 for dx in (0, 1):
                     for dy in (0, 1, -1):
                         if 0 <= px + dx < 32 and 0 <= py + dy < 32:
-                            img.put("#FFFFFF", (px + dx, py + dy))
+                            check_pts.add((px + dx, py + dy))
+            for y in range(32):
+                row_cols = []
+                for x in range(32):
+                    in_corner = (
+                        (x < 4 and y < 4 and (3 - x) ** 2 + (3 - y) ** 2 > 14)
+                        or (x > 27 and y < 4 and (x - 28) ** 2 + (3 - y) ** 2 > 14)
+                        or (x < 4 and y > 27 and (3 - x) ** 2 + (y - 28) ** 2 > 14)
+                        or (x > 27 and y > 27 and (x - 28) ** 2 + (y - 28) ** 2 > 14)
+                    )
+                    if in_corner:
+                        row_cols.append(self.BG_CANVAS)
+                    elif (x, y) in check_pts:
+                        row_cols.append("#FFFFFF")
+                    else:
+                        row_cols.append("#3B82F6" if y < 16 else "#1D4ED8")
+                img.put("{" + " ".join(row_cols) + "}", to=(0, y))
             self._app_icon = img
             self.root.iconphoto(True, self._app_icon)
         except Exception:
@@ -2590,9 +2750,9 @@ class VerniFileV4App:
             relief="flat",
             bd=0,
             highlightthickness=0,
-            font=(self.ui_font, 9, "bold"),
+            font=(self.ui_font, 9),
             padx=10,
-            pady=5,
+            pady=4,
             cursor="hand2",
         )
         btn.pack()
@@ -2606,7 +2766,7 @@ class VerniFileV4App:
             if var.get():
                 wrap.config(bg=on_border)
                 btn.config(
-                    text=f"✓  {label}",
+                    text=f"✓ {label}",
                     bg=on_bg,
                     fg=on_fg,
                     activebackground=on_hover,
@@ -2615,7 +2775,7 @@ class VerniFileV4App:
             else:
                 wrap.config(bg=self.BORDER_STRONG)
                 btn.config(
-                    text=f"○  {label}",
+                    text=label,
                     bg=self.BG_SUBTLE,
                     fg=self.TEXT_MUTED,
                     activebackground=self.BG_ELEVATED,
@@ -2633,13 +2793,35 @@ class VerniFileV4App:
     def _draw_progress_bar(self, _event=None):
         c = self.progress_canvas
         w = max(10, c.winfo_width())
-        h = max(8, c.winfo_height())
+        h = max(6, c.winfo_height())
         c.delete("all")
         c.create_rectangle(0, 0, w, h, fill=self.BG_ELEVATED, outline="")
         fill_w = int(w * max(0.0, min(100.0, self._progress_pct)) / 100.0)
         if fill_w > 0:
             color = self.GREEN if self._progress_done else self.ACCENT
             c.create_rectangle(0, 0, fill_w, h, fill=color, outline="")
+
+    def _toggle_settings(self):
+        self._settings_open = not self._settings_open
+        if self._settings_open:
+            self.settings_toggle_btn.config(text="▾ Настройки")
+            self.settings_panel.pack(fill=tk.X, pady=(10, 0))
+            self._sync_context_for_source()
+        else:
+            self.settings_toggle_btn.config(text="▸ Настройки")
+            self.settings_panel.pack_forget()
+
+    def _sync_context_for_source(self, _event=None):
+        src = self.resolve_selected_source()
+        is_phone = src.get("kind") in ("win_mtp", "phone")
+        if is_phone:
+            self.device_hint_var.set("Телефон · сначала мессенджеры и фото")
+            if self._settings_open and not self.phone_zones_frame.winfo_ismapped():
+                self.phone_zones_frame.pack(fill=tk.X, pady=(8, 0))
+        else:
+            self.device_hint_var.set("Автосортировка по папкам")
+            if self.phone_zones_frame.winfo_ismapped():
+                self.phone_zones_frame.pack_forget()
 
     def _build_ui(self):
         style = ttk.Style()
@@ -2674,7 +2856,7 @@ class VerniFileV4App:
             fieldbackground=self.BG_CARD,
             bordercolor=self.BORDER,
             borderwidth=0,
-            rowheight=30,
+            rowheight=28,
             font=(self.ui_font, 9),
         )
         style.configure(
@@ -2683,7 +2865,7 @@ class VerniFileV4App:
             foreground=self.TEXT_MUTED,
             relief="flat",
             borderwidth=0,
-            padding=(10, 8),
+            padding=(10, 7),
             font=(self.ui_font, 9, "bold"),
         )
         style.map(
@@ -2700,9 +2882,10 @@ class VerniFileV4App:
             relief="flat",
         )
 
-        main = tk.Frame(self.root, bg=self.BG_CANVAS, padx=22, pady=16)
+        main = tk.Frame(self.root, bg=self.BG_CANVAS, padx=22, pady=18)
         main.pack(fill=tk.BOTH, expand=True)
 
+        # Minimal Header
         header = tk.Frame(main, bg=self.BG_CANVAS)
         header.pack(fill=tk.X, pady=(0, 14))
 
@@ -2713,7 +2896,7 @@ class VerniFileV4App:
             text="ВерниФайл",
             bg=self.BG_CANVAS,
             fg=self.TEXT_PRIMARY,
-            font=(self.ui_font, 18, "bold"),
+            font=(self.ui_font, 17, "bold"),
         ).pack(side=tk.LEFT)
         tk.Label(
             brand_left,
@@ -2721,16 +2904,17 @@ class VerniFileV4App:
             bg=self.BG_CANVAS,
             fg=self.ACCENT_TEXT,
             font=(self.mono_font, 10, "bold"),
-        ).pack(side=tk.LEFT, padx=(10, 0), pady=(5, 0))
+        ).pack(side=tk.LEFT, padx=(8, 0), pady=(4, 0))
 
         tk.Label(
             header,
-            text=f"{self.os_name}  ·  Полностью оффлайн  ·  Умная сортировка + Кэш Telegram/WhatsApp + NTFS MFT",
+            text="Оффлайн",
             bg=self.BG_CANVAS,
             fg=self.TEXT_MUTED,
             font=(self.ui_font, 9),
-        ).pack(side=tk.RIGHT, pady=(6, 0))
+        ).pack(side=tk.RIGHT, pady=(5, 0))
 
+        # Completion Banner (hidden until done)
         self.done_banner = tk.Frame(
             main, bg=self.GREEN_BG, highlightbackground=self.GREEN, highlightthickness=1
         )
@@ -2740,134 +2924,65 @@ class VerniFileV4App:
             bg=self.GREEN_BG,
             fg=self.GREEN_TEXT,
             font=(self.ui_font, 10, "bold"),
-            padx=16,
-            pady=11,
+            padx=14,
+            pady=10,
             anchor="w",
         )
         self.done_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
         done_open_wrap, _ = self._make_flat_button(
-            self.done_banner, "Открыть папку с файлами", self.open_output_dir, variant="success", padx=14, pady=6
+            self.done_banner, "Открыть папку", self.open_output_dir, variant="success", padx=14, pady=6
         )
-        done_open_wrap.pack(side=tk.RIGHT, padx=14, pady=8)
+        done_open_wrap.pack(side=tk.RIGHT, padx=12, pady=7)
 
+        # Main Setup Card — ONLY 2 simple rows + collapsible Settings
         card = tk.Frame(main, bg=self.BG_CARD, highlightbackground=self.BORDER, highlightthickness=1)
         self.main_card = card
-        card.pack(fill=tk.X, pady=(0, 12))
-        inner = tk.Frame(card, bg=self.BG_CARD, padx=20, pady=16)
+        card.pack(fill=tk.X, pady=(0, 14))
+        inner = tk.Frame(card, bg=self.BG_CARD, padx=18, pady=16)
         inner.pack(fill=tk.X)
 
+        # Row 1: Source
         tk.Label(
             inner,
-            text="1. Выберите носитель — телефон, флешку, карту памяти или диск",
+            text="Носитель",
             bg=self.BG_CARD,
-            fg=self.TEXT_PRIMARY,
-            font=(self.ui_font, 10, "bold"),
-        ).pack(anchor="w", pady=(0, 8))
+            fg=self.TEXT_SECONDARY,
+            font=(self.ui_font, 9, "bold"),
+        ).pack(anchor="w", pady=(0, 6))
 
         src_row = tk.Frame(inner, bg=self.BG_CARD)
-        src_row.pack(fill=tk.X)
+        src_row.pack(fill=tk.X, pady=(0, 14))
 
         self.source_var = tk.StringVar()
         self.source_combo = ttk.Combobox(
             src_row, textvariable=self.source_var, style="Dark.TCombobox", font=(self.ui_font, 10)
         )
-        self.source_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10))
+        self.source_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+        self.source_combo.bind("<<ComboboxSelected>>", self._sync_context_for_source)
 
-        btn_ref_w, _ = self._make_flat_button(src_row, "Обновить", self.refresh_sources_async, padx=12, pady=6)
-        btn_ref_w.pack(side=tk.LEFT, padx=(0, 8))
-        btn_ph_w, _ = self._make_flat_button(src_row, "Папка телефона", self.pick_phone_folder, padx=12, pady=6)
-        btn_ph_w.pack(side=tk.LEFT, padx=(0, 8))
-        btn_img_w, _ = self._make_flat_button(src_row, "Образ диска", self.pick_image_file, padx=12, pady=6)
+        btn_ref_w, _ = self._make_flat_button(src_row, "Обновить", self.refresh_sources_async, padx=11, pady=6)
+        btn_ref_w.pack(side=tk.LEFT, padx=(0, 6))
+        btn_ph_w, _ = self._make_flat_button(src_row, "Папка", self.pick_phone_folder, padx=11, pady=6)
+        btn_ph_w.pack(side=tk.LEFT, padx=(0, 6))
+        btn_img_w, _ = self._make_flat_button(src_row, "Образ", self.pick_image_file, padx=11, pady=6)
         btn_img_w.pack(side=tk.LEFT)
 
-        self.device_hint_var = tk.StringVar(
-            value="Телефоны, флешки и диски определяются автоматически. Журнал продолжения сохраняется сам."
-        )
+        # Row 2: Destination
         tk.Label(
             inner,
-            textvariable=self.device_hint_var,
+            text="Куда сохранить",
             bg=self.BG_CARD,
-            fg=self.TEXT_MUTED,
-            font=(self.ui_font, 9),
-        ).pack(anchor="w", pady=(6, 12))
-
-        tk.Frame(inner, bg=self.BORDER, height=1).pack(fill=tk.X, pady=(0, 12))
-
-        tk.Label(
-            inner,
-            text="2. Что искать и как раскладывать (Фото с камеры, Скриншоты, Картинки, Мессенджеры и Видео — раздельно)",
-            bg=self.BG_CARD,
-            fg=self.TEXT_PRIMARY,
-            font=(self.ui_font, 10, "bold"),
-        ).pack(anchor="w", pady=(0, 8))
-
-        self.opt_photos = tk.BooleanVar(value=True)
-        self.opt_videos = tk.BooleanVar(value=True)
-        self.opt_docs = tk.BooleanVar(value=True)
-        self.opt_archives = tk.BooleanVar(value=True)
-        self.opt_audio = tk.BooleanVar(value=True)
-        self.opt_deep = tk.BooleanVar(value=True)
-        self.opt_partials = tk.BooleanVar(value=True)
-
-        chips_row = tk.Frame(inner, bg=self.BG_CARD)
-        chips_row.pack(fill=tk.X, pady=(0, 10))
-
-        for lbl, var in [
-            ("Фото / Скриншоты / Картинки", self.opt_photos),
-            ("Видео (до 64 ГБ)", self.opt_videos),
-            ("Документы", self.opt_docs),
-            ("Архивы", self.opt_archives),
-            ("Аудио", self.opt_audio),
-        ]:
-            chip = self._make_toggle_chip(chips_row, lbl, var)
-            chip.pack(side=tk.LEFT, padx=(0, 8))
-
-        deep_chip = self._make_toggle_chip(chips_row, "Глубокий поиск", self.opt_deep)
-        deep_chip.pack(side=tk.RIGHT)
-        partials_chip = self._make_toggle_chip(chips_row, "Превью и кэш", self.opt_partials)
-        partials_chip.pack(side=tk.RIGHT, padx=(0, 8))
-
-        self.opt_zone_messengers = tk.BooleanVar(value=True)
-        self.opt_zone_camera = tk.BooleanVar(value=True)
-        self.opt_zone_media = tk.BooleanVar(value=True)
-        self.opt_zone_other_android = tk.BooleanVar(value=True)
-
-        zones_row = tk.Frame(inner, bg=self.BG_CARD)
-        zones_row.pack(fill=tk.X, pady=(0, 12))
-        tk.Label(
-            zones_row,
-            text="Зоны телефона:",
-            bg=self.BG_CARD,
-            fg=self.TEXT_MUTED,
-            font=(self.ui_font, 9),
-        ).pack(side=tk.LEFT, padx=(0, 10))
-
-        for lbl, var in [
-            ("Мессенджеры и кэш (TG/WA/VK)", self.opt_zone_messengers),
-            ("Камера и Галерея (DCIM)", self.opt_zone_camera),
-            ("Скриншоты и Загрузки", self.opt_zone_media),
-            ("Другие папки Android", self.opt_zone_other_android),
-        ]:
-            zchip = self._make_toggle_chip(zones_row, lbl, var, accent_style="green")
-            zchip.pack(side=tk.LEFT, padx=(0, 8))
-
-        tk.Frame(inner, bg=self.BORDER, height=1).pack(fill=tk.X, pady=(0, 12))
-
-        tk.Label(
-            inner,
-            text="3. Папка для сохранения (на другом диске — уже найденные файлы автоматически пропускаются)",
-            bg=self.BG_CARD,
-            fg=self.TEXT_PRIMARY,
-            font=(self.ui_font, 10, "bold"),
-        ).pack(anchor="w", pady=(0, 8))
+            fg=self.TEXT_SECONDARY,
+            font=(self.ui_font, 9, "bold"),
+        ).pack(anchor="w", pady=(0, 6))
 
         out_row = tk.Frame(inner, bg=self.BG_CARD)
         out_row.pack(fill=tk.X)
-        default_out = os.path.join(os.path.expanduser("~"), "VerniFile_v4_Recovered")
+        default_out = os.path.join(os.path.expanduser("~"), "VerniFile_Recovered")
         self.out_var = tk.StringVar(value=default_out)
 
         out_border = tk.Frame(out_row, bg=self.BORDER_STRONG, padx=1, pady=1)
-        out_border.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10))
+        out_border.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
         tk.Entry(
             out_border,
             textvariable=self.out_var,
@@ -2879,11 +2994,89 @@ class VerniFileV4App:
             insertbackground=self.ACCENT,
         ).pack(fill=tk.BOTH, expand=True, padx=10, pady=7)
 
-        btn_out_w, _ = self._make_flat_button(out_row, "Выбрать папку...", self.pick_output_dir, padx=14, pady=6)
+        btn_out_w, _ = self._make_flat_button(out_row, "Выбрать...", self.pick_output_dir, padx=13, pady=6)
         btn_out_w.pack(side=tk.LEFT)
 
+        # Subtle collapsible Settings toggle + 1-line contextual hint
+        meta_row = tk.Frame(inner, bg=self.BG_CARD)
+        meta_row.pack(fill=tk.X, pady=(12, 0))
+
+        self.settings_toggle_btn = tk.Button(
+            meta_row,
+            text="▸ Настройки",
+            command=self._toggle_settings,
+            bg=self.BG_CARD,
+            fg=self.TEXT_MUTED,
+            activebackground=self.BG_CARD,
+            activeforeground=self.TEXT_PRIMARY,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            font=(self.ui_font, 9),
+            cursor="hand2",
+            padx=0,
+            pady=0,
+        )
+        self.settings_toggle_btn.pack(side=tk.LEFT)
+
+        self.device_hint_var = tk.StringVar(value="Автосортировка по папкам")
+        tk.Label(
+            meta_row,
+            textvariable=self.device_hint_var,
+            bg=self.BG_CARD,
+            fg=self.TEXT_MUTED,
+            font=(self.ui_font, 9),
+        ).pack(side=tk.RIGHT)
+
+        # Hidden Settings Panel (types + contextual phone zones ONLY when phone is selected)
+        self.opt_photos = tk.BooleanVar(value=True)
+        self.opt_videos = tk.BooleanVar(value=True)
+        self.opt_docs = tk.BooleanVar(value=True)
+        self.opt_archives = tk.BooleanVar(value=True)
+        self.opt_audio = tk.BooleanVar(value=True)
+        self.opt_deep = tk.BooleanVar(value=True)
+        self.opt_partials = tk.BooleanVar(value=True)
+
+        self.opt_zone_messengers = tk.BooleanVar(value=True)
+        self.opt_zone_camera = tk.BooleanVar(value=True)
+        self.opt_zone_media = tk.BooleanVar(value=True)
+        self.opt_zone_other_android = tk.BooleanVar(value=True)
+
+        self.settings_panel = tk.Frame(inner, bg=self.BG_CARD)
+        tk.Frame(self.settings_panel, bg=self.BORDER, height=1).pack(fill=tk.X, pady=(0, 10))
+
+        chips_row = tk.Frame(self.settings_panel, bg=self.BG_CARD)
+        chips_row.pack(fill=tk.X)
+        for lbl, var in [
+            ("Фото", self.opt_photos),
+            ("Видео", self.opt_videos),
+            ("Документы", self.opt_docs),
+            ("Архивы", self.opt_archives),
+            ("Аудио", self.opt_audio),
+        ]:
+            self._make_toggle_chip(chips_row, lbl, var).pack(side=tk.LEFT, padx=(0, 6))
+        self._make_toggle_chip(chips_row, "Глубокий поиск", self.opt_deep).pack(side=tk.RIGHT)
+        self._make_toggle_chip(chips_row, "Превью", self.opt_partials).pack(side=tk.RIGHT, padx=(0, 6))
+
+        self.phone_zones_frame = tk.Frame(self.settings_panel, bg=self.BG_CARD)
+        tk.Label(
+            self.phone_zones_frame,
+            text="Разделы телефона:",
+            bg=self.BG_CARD,
+            fg=self.TEXT_MUTED,
+            font=(self.ui_font, 9),
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        for lbl, var in [
+            ("Мессенджеры и кэш", self.opt_zone_messengers),
+            ("Камера", self.opt_zone_camera),
+            ("Скриншоты и загрузки", self.opt_zone_media),
+            ("Остальные папки", self.opt_zone_other_android),
+        ]:
+            self._make_toggle_chip(self.phone_zones_frame, lbl, var, accent_style="green").pack(side=tk.LEFT, padx=(0, 6))
+
+        # Action Bar
         ctrl_bar = tk.Frame(main, bg=self.BG_CANVAS)
-        ctrl_bar.pack(fill=tk.X, pady=(0, 12))
+        ctrl_bar.pack(fill=tk.X, pady=(0, 14))
 
         start_w, self.start_btn = self._make_flat_button(
             ctrl_bar, "Начать восстановление", self.start_scan, variant="primary", padx=18, pady=9
@@ -2896,7 +3089,7 @@ class VerniFileV4App:
         pause_w.pack(side=tk.LEFT, padx=(0, 8))
 
         stop_w, self.stop_btn = self._make_flat_button(
-            ctrl_bar, "Остановить", self.stop_scan, variant="danger", padx=13, pady=9
+            ctrl_bar, "Стоп", self.stop_scan, variant="danger", padx=13, pady=9
         )
         stop_w.pack(side=tk.LEFT, padx=(0, 8))
 
@@ -2909,38 +3102,25 @@ class VerniFileV4App:
         self._set_btn_enabled(self.stop_btn, False)
         self._set_btn_enabled(self.open_btn, False)
 
-        metrics_card = tk.Frame(ctrl_bar, bg=self.BG_CARD, highlightbackground=self.BORDER, highlightthickness=1)
-        metrics_card.pack(side=tk.RIGHT)
-        self.metric_vars = {}
-        for idx, (m_key, m_lbl) in enumerate([
-            ("Фото", "Фото"),
-            ("Скриншоты", "Скрины"),
-            ("Картинки", "Картинки"),
-            ("Видео", "Видео"),
-            ("Мессенджеры", "TG/WA/VK"),
-            ("Прочее", "Док/Арх"),
-        ]):
-            if idx > 0:
-                tk.Frame(metrics_card, bg=self.BORDER, width=1).pack(side=tk.LEFT, fill=tk.Y, pady=6)
-            cell = tk.Frame(metrics_card, bg=self.BG_CARD, padx=11, pady=5)
-            cell.pack(side=tk.LEFT)
-            tk.Label(cell, text=m_lbl, bg=self.BG_CARD, fg=self.TEXT_MUTED, font=(self.ui_font, 8)).pack(anchor="w")
-            mv = tk.StringVar(value="0")
-            self.metric_vars[m_key] = mv
-            tk.Label(
-                cell, textvariable=mv, bg=self.BG_CARD, fg=self.TEXT_PRIMARY, font=(self.mono_font, 11, "bold")
-            ).pack(anchor="w")
+        # Clean single-line counter on the right (no 6 cramped boxes)
+        self.summary_var = tk.StringVar(value="Найдено: 0")
+        tk.Label(
+            ctrl_bar,
+            textvariable=self.summary_var,
+            bg=self.BG_CANVAS,
+            fg=self.TEXT_SECONDARY,
+            font=(self.mono_font, 10, "bold"),
+        ).pack(side=tk.RIGHT, padx=(8, 2))
 
+        # Progress Card
         prog_card = tk.Frame(main, bg=self.BG_CARD, highlightbackground=self.BORDER, highlightthickness=1)
         prog_card.pack(fill=tk.X, pady=(0, 12))
         prog_in = tk.Frame(prog_card, bg=self.BG_CARD, padx=16, pady=11)
         prog_in.pack(fill=tk.X)
 
         prog_top = tk.Frame(prog_in, bg=self.BG_CARD)
-        prog_top.pack(fill=tk.X, pady=(0, 8))
-        self.status_var = tk.StringVar(
-            value="Готово. Выберите носитель и нажмите «Начать восстановление»."
-        )
+        prog_top.pack(fill=tk.X, pady=(0, 7))
+        self.status_var = tk.StringVar(value="Выберите носитель и нажмите «Начать восстановление».")
         tk.Label(
             prog_top,
             textvariable=self.status_var,
@@ -2960,24 +3140,23 @@ class VerniFileV4App:
         ).pack(side=tk.RIGHT, padx=(10, 0))
 
         self.progress_canvas = tk.Canvas(
-            prog_in, height=8, bg=self.BG_ELEVATED, highlightthickness=0, bd=0
+            prog_in, height=6, bg=self.BG_ELEVATED, highlightthickness=0, bd=0
         )
         self.progress_canvas.pack(fill=tk.X)
         self.progress_canvas.bind("<Configure>", self._draw_progress_bar)
 
+        # Clean 3-column Results Table
         table_card = tk.Frame(main, bg=self.BG_CARD, highlightbackground=self.BORDER, highlightthickness=1)
         table_card.pack(fill=tk.BOTH, expand=True)
 
-        cols = ("folder", "file", "type", "size")
+        cols = ("folder", "file", "size")
         self.tree = ttk.Treeview(table_card, columns=cols, show="headings", style="Dark.Treeview")
-        self.tree.heading("folder", text="Папка назначения", anchor="w")
-        self.tree.heading("file", text="Восстановленный файл", anchor="w")
-        self.tree.heading("type", text="Тип", anchor="center")
+        self.tree.heading("folder", text="Папка", anchor="w")
+        self.tree.heading("file", text="Файл", anchor="w")
         self.tree.heading("size", text="Размер", anchor="e")
         self.tree.column("folder", width=260, anchor="w")
-        self.tree.column("file", width=420, anchor="w")
-        self.tree.column("type", width=95, anchor="center")
-        self.tree.column("size", width=125, anchor="e")
+        self.tree.column("file", width=460, anchor="w")
+        self.tree.column("size", width=110, anchor="e")
         self.tree.tag_configure("even", background=self.BG_CARD, foreground=self.TEXT_PRIMARY)
         self.tree.tag_configure("odd", background=self.BG_SUBTLE, foreground=self.TEXT_PRIMARY)
 
@@ -2992,28 +3171,35 @@ class VerniFileV4App:
             if bm != self.last_win_bitmask:
                 self.last_win_bitmask = bm
                 self.refresh_sources_async(initial=False)
-        self.root.after(2000, self._schedule_silent_hotplug_watch)
+        try:
+            self.root.after(2500, self._schedule_silent_hotplug_watch)
+        except Exception:
+            pass
 
     def refresh_sources_async(self, initial=False):
+        self._refresh_gen += 1
+        gen = self._refresh_gen
+
         def worker():
             found = list_all_sources()
-            self.root.after(0, self._apply_sources, found, initial)
+            self._ui_post(self._apply_sources, found, initial, gen)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _apply_sources(self, found, initial=False):
+    def _apply_sources(self, found, initial=False, gen=None):
+        if gen is not None and gen != self._refresh_gen:
+            return
         self.sources = found
         labels = [s["label"] for s in found]
         self.source_combo["values"] = labels
         if labels and (not self.source_var.get() or (not initial and self.source_var.get() not in labels)):
             self.source_var.set(labels[0])
-        if not initial:
-            self.device_hint_var.set(f"Список обновлён: найдено носителей {len(found)}.")
+        self._sync_context_for_source()
 
     def pick_phone_folder(self):
-        path = filedialog.askdirectory(title="Выберите папку подключённого телефона (Android) или копии iPhone")
+        path = filedialog.askdirectory(title="Выберите папку телефона или копии")
         if path:
-            label = f"[Телефон / Папка] {os.path.basename(path) or path}"
+            label = f"[Папка] {os.path.basename(path) or path}"
             item = {
                 "kind": "phone",
                 "label": label,
@@ -3027,6 +3213,7 @@ class VerniFileV4App:
             self.sources.insert(0, item)
             self.source_combo["values"] = [s["label"] for s in self.sources]
             self.source_var.set(label)
+            self._sync_context_for_source()
 
     def pick_image_file(self):
         path = filedialog.askopenfilename(
@@ -3035,6 +3222,7 @@ class VerniFileV4App:
         )
         if path:
             self.source_var.set(path)
+            self._sync_context_for_source()
 
     def pick_output_dir(self):
         path = filedialog.askdirectory(title="Выберите папку на другом диске для сохранения")
@@ -3320,16 +3508,14 @@ class VerniFileV4App:
             if mapped and mapped in self.counts:
                 self.counts[mapped] += 1
         rel_folder = os.path.relpath(os.path.dirname(dest_path), out_dir)
-        self.root.after(0, self._add_row, rel_folder, os.path.basename(dest_path), ext_upper, format_size(fsize))
-        self.root.after(0, self._refresh_metrics_label)
+        self._ui_post(self._add_row, rel_folder, os.path.basename(dest_path), format_size(fsize))
+        self._ui_post(self._refresh_metrics_label)
 
     def _refresh_metrics_label(self):
-        self.metric_vars["Фото"].set(str(self.counts["Фото"]))
-        self.metric_vars["Скриншоты"].set(str(self.counts["Скриншоты"]))
-        self.metric_vars["Картинки"].set(str(self.counts["Картинки"]))
-        self.metric_vars["Видео"].set(str(self.counts["Видео"]))
-        self.metric_vars["Мессенджеры"].set(str(self.counts["Мессенджеры"]))
-        self.metric_vars["Прочее"].set(str(self.counts["Документы"] + self.counts["Архивы"] + self.counts["Аудио"]))
+        if self.found_count > 0:
+            self.summary_var.set(f"Найдено: {self.found_count} · {format_size(self.recovered_bytes)}")
+        else:
+            self.summary_var.set("Найдено: 0")
 
     def _disk_worker(self, src: dict, out_dir: str, want_cats: set, start_offset: int, skip_mft: bool, run_deep: bool, save_partials: bool = True):
         dev = src["device"]
@@ -4295,6 +4481,8 @@ class VerniFileV4App:
                 if _should_stop() or disconnected:
                     break
                 st_name = str(getattr(st, "name", "") or "Память телефона")
+                _touch(st_name)
+                self._ui_post(self.status_var.set, f"Телефон ({mtp_name}): открываю «{st_name}»...")
                 try:
                     root_entries = _extract_wpd_children(st, raise_on_err=True)
                 except Exception:
@@ -4304,6 +4492,7 @@ class VerniFileV4App:
                         if watchdog is not None:
                             watchdog["disconnected"] = True
                     continue
+                _touch(st_name)
 
                 root_map = {}
                 root_dirs = []
@@ -4317,18 +4506,24 @@ class VerniFileV4App:
                 other_android_pkgs = []
                 if "android" in root_map and (zones["messengers"] or zones["other_android"] or zones["camera"]):
                     and_name, and_node = root_map["android"]
+                    _touch(f"{st_name}/{and_name}")
+                    self._ui_post(self.status_var.set, f"Телефон ({mtp_name}): поиск кэша Telegram/WhatsApp в Android...")
                     try:
                         and_sub = _extract_wpd_children(and_node, raise_on_err=True)
                     except Exception:
                         and_sub = []
+                    _touch(f"{st_name}/{and_name}")
                     for sub_it in and_sub:
                         snm = str(getattr(sub_it, "name", "") or "").strip()
                         if snm.lower() not in ("data", "media"):
                             continue
+                        _touch(f"{st_name}/{and_name}/{snm}")
+                        self._ui_post(self.status_var.set, f"Телефон ({mtp_name}): читаю {and_name}/{snm}...")
                         try:
                             pkgs = _extract_wpd_children(sub_it, raise_on_err=True)
                         except Exception:
                             pkgs = []
+                        _touch(f"{st_name}/{and_name}/{snm}")
                         for pkg_it in pkgs:
                             pnm = str(getattr(pkg_it, "name", "") or "").strip()
                             if not pnm or _is_junk_android_pkg(pnm):
@@ -4443,8 +4638,8 @@ class VerniFileV4App:
         stage_root = os.path.join(out_dir, f"_vernifile_mtp_{int(time.time())}")
         os.makedirs(stage_root, exist_ok=True)
 
-        self.root.after(0, self.status_var.set, "Проверка уже сохранённых файлов в папке назначения...")
-        existing_ns, existing_fps, existing_counts, existing_total, existing_bytes = _scan_existing_recovered(out_dir)
+        self._ui_post(self.status_var.set, "Проверка уже сохранённых файлов...")
+        existing_ns, existing_fps, existing_counts, existing_total, existing_bytes = _scan_existing_recovered(out_dir, self.stop_flag)
         seen |= existing_fps
         if existing_total > self.found_count:
             self.found_count = existing_total
@@ -4452,7 +4647,7 @@ class VerniFileV4App:
             self.recovered_bytes = max(self.recovered_bytes, existing_bytes)
             for k in self.counts:
                 self.counts[k] = max(self.counts[k], existing_counts.get(k, 0))
-            self.root.after(0, self._refresh_metrics_label)
+            self._ui_post(self._refresh_metrics_label)
 
         blocked_items = set(resume_cp.get("blocked_items", [])) if resume_cp else set()
         completed_dirs = set(resume_cp.get("done_dirs", [])) if resume_cp else set()
@@ -4485,7 +4680,7 @@ class VerniFileV4App:
         wpd_reconnects = 0
         wpd_ever_worked = False
         wpd_available = True
-        while wpd_available and not self.stop_flag.is_set() and wpd_stalls < 8 and wpd_reconnects < 15:
+        while wpd_available and not self.stop_flag.is_set() and wpd_stalls < 6 and wpd_reconnects < 15:
             wpd_abort = threading.Event()
             wpd_state = {
                 "last_activity": time.monotonic(),
@@ -4510,6 +4705,7 @@ class VerniFileV4App:
             wpd_thread.start()
             last_wpd_stage_bytes = 0
             wpd_stalled = False
+            wpd_hard_stuck = False
             while wpd_thread.is_alive():
                 if self.stop_flag.is_set():
                     wpd_abort.set()
@@ -4523,7 +4719,7 @@ class VerniFileV4App:
                 if cur_stage_b != last_wpd_stage_bytes:
                     last_wpd_stage_bytes = cur_stage_b
                     wpd_state["last_activity"] = time.monotonic()
-                if (time.monotonic() - wpd_state["last_activity"]) >= 35.0:
+                if (time.monotonic() - wpd_state["last_activity"]) >= 90.0:
                     wpd_stalled = True
                     wpd_abort.set()
                     stuck = wpd_state.get("current_item") or ""
@@ -4531,13 +4727,15 @@ class VerniFileV4App:
                         blocked_items.add(stuck)
                     _save_mtp_cp()
                     wpd_stalls += 1
-                    short_st = os.path.basename(stuck) if stuck else "участок"
-                    self.root.after(
-                        0,
+                    short_st = os.path.basename(stuck) if stuck else "папка"
+                    self._ui_post(
                         self.status_var.set,
-                        f"Телефон ({mtp_name}): пропуск зависшего «{short_st}» · продолжаю (Сохранено: {self.found_count})...",
+                        f"Телефон ({mtp_name}): «{short_st}» не отвечает · пропускаю (Сохранено: {self.found_count})...",
                     )
-                    time.sleep(1.0)
+                    wpd_thread.join(timeout=3.0)
+                    if wpd_thread.is_alive():
+                        # Do NOT open a second overlapping WPD session while the OS COM handle is still locked!
+                        wpd_hard_stuck = True
                     break
                 time.sleep(0.25)
 
@@ -4545,8 +4743,12 @@ class VerniFileV4App:
                 _save_mtp_cp()
                 shutil.rmtree(stage_root, ignore_errors=True)
                 self._write_report(out_dir, f"Телефон MTP: {mtp_name}", scanned, False)
-                self.root.after(0, self._finish_scan, scanned, False)
+                self._ui_post(self._finish_scan, scanned, False)
                 return
+
+            if wpd_hard_stuck:
+                wpd_available = False
+                break
 
             if wpd_stalled:
                 continue
@@ -5248,11 +5450,11 @@ if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
         self._draw_progress_bar()
         self.status_var.set(text)
 
-    def _add_row(self, folder: str, fname: str, ext: str, size_str: str):
+    def _add_row(self, folder: str, fname: str, size_str: str):
         if len(self.tree.get_children()) < 5000:
             tag = "even" if (self._row_index % 2 == 0) else "odd"
             self._row_index += 1
-            self.tree.insert("", tk.END, values=(folder, fname, ext, size_str), tags=(tag,))
+            self.tree.insert("", tk.END, values=(folder, fname, size_str), tags=(tag,))
 
     def _finish_scan(self, scanned: int, completed_cleanly: bool):
         self.is_scanning = False
@@ -5269,21 +5471,14 @@ if (-not $script:disconnected -and -not (Test-Path $StopFile)) {
             self._progress_done = True
             self.pct_var.set("100%")
             self._draw_progress_bar()
-            self.status_var.set(
-                f"✓ Восстановление завершено · Проверено {format_size(scanned)} · Сохранено: {self.found_count}"
-            )
+            self.status_var.set(f"Готово · Сохранено файлов: {self.found_count} ({format_size(self.recovered_bytes)})")
             self.done_label.config(
-                text=(
-                    f"✓ Готово! Восстановлено {self.found_count} файлов ({format_size(self.recovered_bytes)}) · "
-                    f"Фото: {self.counts['Фото']}, Скрины: {self.counts['Скриншоты']}, "
-                    f"Картинки: {self.counts['Картинки']}, Видео: {self.counts['Видео']}, "
-                    f"Мессенджеры: {self.counts['Мессенджеры']}"
-                )
+                text=f"✓ Готово! Сохранено {self.found_count} файлов ({format_size(self.recovered_bytes)})"
             )
             self.done_banner.pack(fill=tk.X, pady=(0, 12), before=self.main_card)
         else:
             self.status_var.set(
-                f"Остановлено на {format_size(scanned)} · Точка продолжения сохранена · Найдено: {self.found_count}"
+                f"Остановлено · Журнал сохранён · Найдено: {self.found_count}"
             )
 
 

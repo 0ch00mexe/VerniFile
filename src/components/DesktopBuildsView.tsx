@@ -6,6 +6,7 @@ import {
   V2_HIGHLIGHTS,
   V3_HIGHLIGHTS,
   V4_HIGHLIGHTS,
+  V5_HIGHLIGHTS,
   buildOsPackageZip,
   getMainScriptSource,
   getOsSpec,
@@ -13,14 +14,16 @@ import {
 
 export const DesktopBuildsView: React.FC = () => {
   const [selectedOs, setSelectedOs] = useState<TargetOS>('windows');
-  const [version, setVersion] = useState<PackageVersion>('v4');
+  const [version, setVersion] = useState<PackageVersion>('v5');
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [showSource, setShowSource] = useState(false);
 
   const spec = getOsSpec(selectedOs, version);
   const scriptSource = getMainScriptSource(version);
   const versionLabel =
-    version === 'v4'
+    version === 'v5'
+      ? 'Версия 5.0'
+      : version === 'v4'
       ? 'Версия 4.0'
       : version === 'v3'
       ? 'Версия 3.0'
@@ -28,7 +31,9 @@ export const DesktopBuildsView: React.FC = () => {
       ? 'Версия 2.0'
       : 'Версия 1.0';
   const activeHighlights =
-    version === 'v4'
+    version === 'v5'
+      ? V5_HIGHLIGHTS
+      : version === 'v4'
       ? V4_HIGHLIGHTS
       : version === 'v3'
       ? V3_HIGHLIGHTS
@@ -65,7 +70,7 @@ export const DesktopBuildsView: React.FC = () => {
           Оффлайн-версии для Windows, macOS и Linux
         </h1>
         <p className="text-sm sm:text-base text-slate-400 mt-2 max-w-2xl leading-relaxed">
-          Полностью автономные программы без доступа в сеть. Версия 4.0 получила тёмную тему, умную сортировку скриншотов, фото и видео, прямой приоритет кэша Telegram/WhatsApp/VK и железобетонное переподключение телефонов.
+          ВерниФайл 5.0 — полностью оффлайн-программа для восстановления фото, видео и любых файлов с компьютера, телефона, флешек и дисков. Простой интерфейс в 2 экрана, мгновенный запуск и умная сортировка по папкам.
         </p>
       </div>
 
@@ -95,7 +100,8 @@ export const DesktopBuildsView: React.FC = () => {
         <div className="inline-flex items-center gap-1 p-1 bg-slate-900 border border-slate-800 rounded-xl overflow-x-auto">
           {(
             [
-              { id: 'v4', label: 'Версия 4.0 (новая)' },
+              { id: 'v5', label: 'Версия 5.0 (новая)' },
+              { id: 'v4', label: 'v4.0' },
               { id: 'v3', label: 'v3.0' },
               { id: 'v2', label: 'v2.0' },
               { id: 'v1', label: 'v1.0' },
@@ -121,10 +127,12 @@ export const DesktopBuildsView: React.FC = () => {
       {activeHighlights && (
         <div className="bg-[#111827] border border-slate-800 rounded-xl p-6 mb-6">
           <h2 className="text-sm font-semibold text-slate-100 mb-3.5">
-            {version === 'v4'
-              ? 'Что нового в ВерниФайл v4.0'
+            {version === 'v5'
+              ? 'Что нового в ВерниФайл v5.0'
+              : version === 'v4'
+              ? 'Возможности Версии 4.0'
               : version === 'v3'
-              ? 'Главные возможности Версии 3.0'
+              ? 'Возможности Версии 3.0'
               : 'Возможности Версии 2.0'}
           </h2>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-2.5">

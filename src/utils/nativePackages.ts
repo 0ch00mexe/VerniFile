@@ -1,11 +1,12 @@
 import { buildZipBlob } from './zipBuilder';
+import vernifileV5Source from '../../desktop/vernifile_v5.py?raw';
 import vernifileV4Source from '../../desktop/vernifile_v4.py?raw';
 import vernifileV3Source from '../../desktop/vernifile_v3.py?raw';
 import vernifileV2Source from '../../desktop/vernifile_v2.py?raw';
 import vernifileV1Source from '../../desktop/vernifile_desktop.py?raw';
 
 export type TargetOS = 'windows' | 'macos' | 'linux';
-export type PackageVersion = 'v4' | 'v3' | 'v2' | 'v1';
+export type PackageVersion = 'v5' | 'v4' | 'v3' | 'v2' | 'v1';
 
 export interface OsPackageSpec {
   id: TargetOS;
@@ -21,6 +22,15 @@ export interface OsPackageSpec {
   steps: string[];
   safetyNote: string;
 }
+
+export const V5_HIGHLIGHTS: string[] = [
+  'Полностью новый спокойный интерфейс в 2 экрана: визуальные карточки носителей без лишнего текста + сфокусированный экран восстановления',
+  'Мгновенный запуск без зависаний: потокобезопасная очередь UI, быстрый предпросмотр уже сохранённых файлов и автоопределение дисков за миллисекунды',
+  'Этап 0 для ПК: чтение корзины Windows ($Recycle.Bin с восстановлением исходных имён из $I-метаданных), затем NTFS $MFT и глубокий поиск до 64 ГБ',
+  'Запуск с правами администратора в 1 клик прямо из окна и автоматический выбор безопасного диска для сохранения',
+  'Умная сортировка без свалки: отдельно Фото с камеры, Скриншоты, Картинки, Мессенджеры (Telegram/WhatsApp/VK), Записи экрана и Видео',
+  'Контекстные фильтры и двойной клик для мгновенного открытия найденных файлов прямо во время работы',
+];
 
 export const V4_HIGHLIGHTS: string[] = [
   'Новая тёмная тема с нативной тёмной рамкой окна Windows и живыми счётчиками по каждой категории',
@@ -50,14 +60,16 @@ export const V2_HIGHLIGHTS: string[] = [
 
 export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec {
   const suffix =
-    version === 'v4' ? '_v4' : version === 'v3' ? '_v3' : version === 'v2' ? '_v2' : '';
+    version === 'v5' ? '_v5' : version === 'v4' ? '_v4' : version === 'v3' ? '_v3' : version === 'v2' ? '_v2' : '';
 
   if (os === 'windows') {
     return {
       id: 'windows',
       name: 'Windows',
       subtitle:
-        version === 'v4'
+        version === 'v5'
+          ? 'Версия 5.0 · Визуальные карточки носителей, Корзина ПК + NTFS MFT + глубокий поиск, кэш Telegram/WhatsApp и мгновенный старт'
+          : version === 'v4'
           ? 'Версия 4.0 · Тёмная тема, умная сортировка (Скрины/Фото/Картинки/TG), кэш Android, WPD MTP и NTFS MFT'
           : version === 'v3'
           ? 'Версия 3.0 · NTFS MFT, видео до 64 ГБ, SSD/HDD, флешки, телефоны, пауза и ETA'
@@ -90,7 +102,9 @@ export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec 
       id: 'macos',
       name: 'macOS',
       subtitle:
-        version === 'v4'
+        version === 'v5'
+          ? 'Версия 5.0 · Визуальные карточки носителей, тёмная тема, умная сортировка, копии iPhone и видео до 64 ГБ'
+          : version === 'v4'
           ? 'Версия 4.0 · Тёмная тема, умная сортировка медиа, кэш мессенджеров, копии iPhone и видео до 64 ГБ'
           : version === 'v3'
           ? 'Версия 3.0 · Видео до 64 ГБ, NTFS MFT, флешки/SSD/HDD, копии iPhone и Android'
@@ -122,7 +136,9 @@ export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec 
     id: 'linux',
     name: 'Linux',
     subtitle:
-      version === 'v4'
+      version === 'v5'
+        ? 'Версия 5.0 · Новый 2-экранный дизайн, умная сортировка, NTFS MFT и глубокий поиск до 64 ГБ'
+        : version === 'v4'
         ? 'Версия 4.0 · Тёмная тема, умная сортировка (Фото/Скрины/Картинки/Мессенджеры), NTFS MFT и видео до 64 ГБ'
         : version === 'v3'
         ? 'Версия 3.0 · NTFS MFT, видео до 64 ГБ, все диски/SSD/флешки, пауза и автопродолжение'
@@ -151,6 +167,7 @@ export function getOsSpec(os: TargetOS, version: PackageVersion): OsPackageSpec 
 }
 
 export function getMainScriptSource(version: PackageVersion): string {
+  if (version === 'v5') return vernifileV5Source;
   if (version === 'v4') return vernifileV4Source;
   if (version === 'v3') return vernifileV3Source;
   if (version === 'v2') return vernifileV2Source;
@@ -159,7 +176,7 @@ export function getMainScriptSource(version: PackageVersion): string {
 
 export function buildOsPackageZip(
   os: TargetOS,
-  version: PackageVersion = 'v4'
+  version: PackageVersion = 'v5'
 ): { blob: Blob; filename: string } {
   const encoder = new TextEncoder();
   const spec = getOsSpec(os, version);

@@ -45,7 +45,7 @@ export const GuideView: React.FC<GuideViewProps> = ({
               2. Сохраняйте результат на другой накопитель
             </h2>
             <p className="text-sm text-slate-400 mt-1.5 leading-relaxed">
-              Если вы восстанавливаете файлы с телефона, флешки или диска D:, всегда указывайте папку сохранения на другой диск. ВерниФайл v4.0 сам разложит всё по папкам: Фото с камеры, Скриншоты, Картинки, Мессенджеры и Видео.
+              Если вы восстанавливаете файлы с телефона, флешки или диска компьютера, всегда указывайте папку сохранения на другой диск. ВерниФайл v5.0 сам подберёт безопасный диск и разложит всё по папкам: Фото с камеры, Скриншоты, Картинки, Мессенджеры и Видео.
             </p>
           </div>
         </div>
@@ -59,7 +59,7 @@ export const GuideView: React.FC<GuideViewProps> = ({
               3. Образ диска в браузере или настольная Версия 4.0 для ПК
             </h2>
             <p className="text-sm text-slate-400 mt-1.5 leading-relaxed">
-              Во вкладке «Восстановление» вы можете проверить любой бинарный образ (<span className="font-mono text-slate-300">.img</span>, <span className="font-mono text-slate-300">.dd</span>, <span className="font-mono text-slate-300">.raw</span>) локально без интернета. Для телефонов Android (кэш Telegram/WhatsApp/VK по WPD MTP), физических дисков на 1 ТБ+ и 4K-видео до 64 ГБ используйте сборку v4.0 для Windows, macOS или Linux.
+              Во вкладке «Восстановление» вы можете проверить любой бинарный образ (<span className="font-mono text-slate-300">.img</span>, <span className="font-mono text-slate-300">.dd</span>, <span className="font-mono text-slate-300">.raw</span>) локально без интернета. Для дисков ПК (Корзина + NTFS), телефонов Android (кэш Telegram/WhatsApp/VK) и видео до 64 ГБ используйте настольную версию v5.0 для Windows, macOS или Linux.
             </p>
           </div>
         </div>
@@ -79,7 +79,7 @@ export const GuideView: React.FC<GuideViewProps> = ({
           onClick={onGoToDesktop}
           className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-slate-200 bg-slate-800 border border-slate-700 hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap shrink-0"
         >
-          Скачать ВерниФайл v4.0
+          Скачать ВерниФайл v5.0
         </button>
       </div>
     </div>
