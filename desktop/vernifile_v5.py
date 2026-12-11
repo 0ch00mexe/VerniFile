@@ -58,7 +58,7 @@ if sys.stderr is None:
     except Exception:
         pass
 
-VERSION = "8.0"
+VERSION = "8.0.2"
 OFFLINE_ONLY = True
 
 SECTOR_SIZE = 512
